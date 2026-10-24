@@ -1,7 +1,7 @@
 # cufelq-agent
 CUFEL-Q* 交易智能体项目
 当前阶段：仓库初始化
-*==及时查看readme更新==*
+*及时查看readme更新*
 
 ## 1.项目目标与范围
 - 做agent
