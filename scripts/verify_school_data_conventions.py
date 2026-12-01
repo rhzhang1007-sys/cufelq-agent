@@ -184,98 +184,147 @@ def run_offline() -> dict:
     }
 
 
+def _query_with_fallback(remote, resource_id: str, *, end_d: date, lookback_days_list: tuple[int, ...], fields: tuple[str, ...], symbols: tuple[str, ...] | None = None):
+    """按由宽到窄的回看窗口试探查询，避免因更早日期无快照而中断整份核验。"""
+    last_err = None
+    for days in lookback_days_list:
+        start_d = end_d - timedelta(days=days)
+        req_kwargs = dict(resource_id=resource_id, start_date=start_d, end_date=end_d, fields=fields)
+        if symbols is not None:
+            req_kwargs["symbols"] = symbols
+        try:
+            df = remote.data.query(DataRequest(**req_kwargs)).read_all()
+            return df, {"status": "OK", "queried_start": start_d.isoformat(), "queried_end": end_d.isoformat(), "rows": int(len(df))}
+        except Exception as exc:
+            last_err = explain_error(exc)
+    return pd.DataFrame(columns=fields), {"status": "FAILED", "error": last_err}
+
+
 def run_live() -> dict:
     cfg = settings()
     preflight(cfg)
     with connect(cfg, timeout_seconds=30) as remote:
+        cutoff = getattr(remote, "data_cutoff", None)
+        print(f"[1/5] 已连接研究库，data_cutoff={cutoff}，正在读取交易日历...", flush=True)
         cal = remote.data.query(DataRequest(
             resource_id="reference.market.trading_calendar",
-            start_date=date(2024, 1, 1),
-            end_date=date.today(),
             fields=("exchange", "cal_date", "is_open"),
         )).read_all()
-        end_d = last_closed_date(cal)
-        start_1y = end_d - timedelta(days=400)
-        start_recent = end_d - timedelta(days=20)
+        end_d = last_closed_date(cal, cutoff)
+        print(f"[2/5] 最近已收盘交易日：{end_d}，正在核验复权方向与金额单位...", flush=True)
 
-        # 1) 复权方向核验（用分红频繁的代表股拉近 400 天）
+        # 1) 复权方向核验（按 400 -> 250 -> 180 -> 90 天逐级回退，保证尽量覆盖至少一个除权季）
         probe_syms = ("000001", "600000", "600519", "601318", "600036", "000333", "601088", "600900")
-        db_1y = remote.data.query(DataRequest(
-            resource_id="market.stock.daily_bars",
+        db_1y, db_meta = _query_with_fallback(
+            remote, "market.stock.daily_bars", end_d=end_d,
+            lookback_days_list=(400, 250, 180, 90, 30),
             symbols=probe_syms,
-            start_date=start_1y,
-            end_date=end_d,
             fields=("symbol", "trading_date", "close", "pre_close", "volume", "amount"),
-        )).read_all()
-        adj_1y = remote.data.query(DataRequest(
-            resource_id="market.stock.adjustment_factors",
+        )
+        adj_1y, adj_meta = _query_with_fallback(
+            remote, "market.stock.adjustment_factors", end_d=end_d,
+            lookback_days_list=(400, 250, 180, 90, 30),
             symbols=probe_syms,
-            start_date=start_1y,
-            end_date=end_d,
             fields=("symbol", "trading_date", "adjustment_factor"),
-        )).read_all()
+        )
 
         # 2) 资金流与成交额单位复核（近 20 天）
-        mf_recent = remote.data.query(DataRequest(
-            resource_id="market.stock.moneyflow_daily",
+        mf_recent, mf_meta = _query_with_fallback(
+            remote, "market.stock.moneyflow_daily", end_d=end_d,
+            lookback_days_list=(20, 10, 5),
             symbols=probe_syms[:4],
-            start_date=start_recent,
-            end_date=end_d,
             fields=(
                 "symbol", "trading_date",
                 "buy_sm_amount", "buy_md_amount", "buy_lg_amount", "buy_elg_amount",
                 "net_mf_amount",
             ),
-        )).read_all()
+        )
 
-        # 3) 中证 500 指数日线覆盖长度
-        idx_500 = remote.data.query(DataRequest(
-            resource_id="market.index.daily_bars",
+        # 3) 中证 500 指数日线覆盖长度（逐级探测最早可用区间）
+        print("[3/5] 正在探测 000905 中证500 指数日线覆盖...", flush=True)
+        idx_500, idx_meta = _query_with_fallback(
+            remote, "market.index.daily_bars", end_d=end_d,
+            lookback_days_list=(700, 400, 250, 180, 120, 60, 20),
             symbols=("000905",),
-            start_date=date(2024, 1, 1),
-            end_date=end_d,
             fields=("symbol", "trading_date", "close", "pre_close"),
-        )).read_all()
+        )
 
-        # 4) CSMAR 三表 DeclareDate 非空率（取最近一天中证 500 前 30 只成分股近 2 年财报）
-        uni = remote.data.query(DataRequest(
-            resource_id="reference.stock.index_universe_daily",
-            start_date=end_d - timedelta(days=10),
-            end_date=end_d,
+        # 4) 中证 500 最新成分快照 + CSMAR 三表 DeclareDate 非空率（逐季独立容错）
+        print("[4/5] 正在读取中证500成分快照与 CSMAR 三表...", flush=True)
+        uni, uni_meta = _query_with_fallback(
+            remote, "reference.stock.index_universe_daily", end_d=end_d,
+            lookback_days_list=(10, 5, 2),
             fields=("symbol", "trading_date", "is_csi500"),
-        )).read_all()
-        uni_500 = uni[uni["is_csi500"].astype(str).isin(("1", "True", "true"))]
-        sample_30 = tuple(sorted(uni_500["symbol"].astype(str).str.zfill(6).unique())[:30]) or probe_syms
-        csmar_start = end_d - timedelta(days=760)
-        csmar_frames = {
-            "balance_sheet": remote.data.query(DataRequest(
-                resource_id="fundamental.csmar.balance_sheet",
-                symbols=sample_30, start_date=csmar_start, end_date=end_d,
-                fields=("Stkcd", "Accper", "Typrep", "DeclareDate", "IfCorrect", "A001000000", "A003100000"),
-            )).read_all(),
-            "income_statement": remote.data.query(DataRequest(
-                resource_id="fundamental.csmar.income_statement",
-                symbols=sample_30, start_date=csmar_start, end_date=end_d,
-                fields=("Stkcd", "Accper", "Typrep", "DeclareDate", "IfCorrect", "B001100000", "B002000101"),
-            )).read_all(),
-            "cash_flow": remote.data.query(DataRequest(
-                resource_id="fundamental.csmar.cash_flow",
-                symbols=sample_30, start_date=csmar_start, end_date=end_d,
-                fields=("Stkcd", "Accper", "Typrep", "DeclareDate", "IfCorrect", "C001000000"),
-            )).read_all(),
+        )
+        if not uni.empty:
+            uni_500 = uni[uni["is_csi500"].astype(str).isin(("1", "True", "true"))]
+            csi500_set = set(uni_500["symbol"].astype(str).str.zfill(6).unique())
+        else:
+            csi500_set = set()
+
+        candidate_quarters = [
+            date(y, m, d)
+            for y in range(end_d.year - 1, end_d.year + 1)
+            for (m, d) in ((3, 31), (6, 30), (9, 30), (12, 31))
+            if date(y, m, d) < end_d
+        ][-4:]
+
+        csmar_specs = {
+            "balance_sheet": ("fundamental.csmar.balance_sheet", ("Stkcd", "Accper", "Typrep", "DeclareDate", "IfCorrect", "A001000000", "A003100000")),
+            "income_statement": ("fundamental.csmar.income_statement", ("Stkcd", "Accper", "Typrep", "DeclareDate", "IfCorrect", "B001100000", "B002000101")),
+            "cash_flow": ("fundamental.csmar.cash_flow", ("Stkcd", "Accper", "Typrep", "DeclareDate", "IfCorrect", "C001000000")),
         }
+        csmar_frames: dict[str, pd.DataFrame] = {}
+        csmar_csi500_frames: dict[str, pd.DataFrame] = {}
+        csmar_query_meta: dict[str, dict] = {}
+        for key, (res_id, flds) in csmar_specs.items():
+            parts = []
+            q_status = {}
+            for qd in candidate_quarters:
+                try:
+                    df_q = remote.data.query(DataRequest(
+                        resource_id=res_id,
+                        start_date=qd,
+                        end_date=qd,
+                        fields=flds,
+                    )).read_all()
+                    q_status[qd.isoformat()] = f"OK({len(df_q)})"
+                    if df_q is not None and not df_q.empty:
+                        parts.append(df_q)
+                except Exception as exc:
+                    q_status[qd.isoformat()] = explain_error(exc)
+            csmar_query_meta[key] = q_status
+            full_df = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=flds)
+            csmar_frames[key] = full_df
+            if not full_df.empty and csi500_set:
+                stk = full_df["Stkcd"].astype(str).str.zfill(6)
+                csmar_csi500_frames[key] = full_df[stk.isin(csi500_set)].copy()
+            else:
+                csmar_csi500_frames[key] = full_df
+        print("[5/5] 全部查询完成，正在汇总报告...", flush=True)
 
     return {
         "mode": "live-campus-research",
+        "data_cutoff": cutoff.isoformat() if cutoff is not None else None,
         "as_of_closed_date": end_d.isoformat(),
-        "units": _check_amount_and_moneyflow(db_1y, mf_recent),
-        "adjustment_direction": _check_adjustment_direction(db_1y, adj_1y),
+        "csi500_member_count": len(csi500_set),
+        "query_meta": {
+            "daily_bars": db_meta,
+            "adjustment_factors": adj_meta,
+            "moneyflow_daily": mf_meta,
+            "index_daily_bars": idx_meta,
+            "index_universe_daily": uni_meta,
+            "csmar_quarters": csmar_query_meta,
+        },
+        "units": _check_amount_and_moneyflow(db_1y, mf_recent) if not db_1y.empty and not mf_recent.empty else {"status": "NO_DATA"},
+        "adjustment_direction": _check_adjustment_direction(db_1y, adj_1y) if not db_1y.empty and not adj_1y.empty else {"status": "NO_DATA"},
         "csi500_index": {
             "rows": int(len(idx_500)),
             "min_date": str(idx_500["trading_date"].min()) if not idx_500.empty else None,
             "max_date": str(idx_500["trading_date"].max()) if not idx_500.empty else None,
         },
-        "csmar_declare_date": _check_csmar_declare_date(csmar_frames),
+        "csmar_declare_date_all_market": _check_csmar_declare_date(csmar_frames),
+        "csmar_declare_date_csi500": _check_csmar_declare_date(csmar_csi500_frames),
     }
 
 

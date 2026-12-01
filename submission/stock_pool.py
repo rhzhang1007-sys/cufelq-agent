@@ -772,18 +772,38 @@ def build_classified_pool(client, trading_date, data_cutoff, *, pool=POOL, style
     benchmark = reader.dated(BENCHMARK, ("symbol", "trading_date", "close", "pre_close"),
                              bench_start, bench_end, [CSI500])
     risk = weekly_risk_metrics(bars, factors, benchmark, anchor_members, risk_days, style)
-    _, rejected = eligible_members(
+    anchor_eligible, rejected = eligible_members(
         anchor_members, securities, anchor,
         mainboard_only=pool.mainboard_only, exclude_st=pool.exclude_st,
     )
     for stock, reason in rejected.items():
         risk[stock]["issues"].append(reason)
-    weekly_styles = classify_styles(anchor_members, risk, style)
+    # 参照分位与 80% 覆盖门槛须以合格研究范围（剔除非主板与 ST 后）为分母，
+    # 避免中证 500 中约 140 只创业板/科创板导致 356/500=71.2% < 80% 而将全部主板标的误标为 DATA_PENDING。
+    weekly_styles = classify_styles(anchor_eligible, risk, style)
+    ref_count_eff = next((v["reference_count"] for v in weekly_styles.values()), 0)
+    req_ref_eff = max(style.min_reference_count, math.ceil(len(anchor_eligible) * style.min_reference_fraction))
     security_records = {r["symbol"]: r for r in securities.to_dict("records")}
     classifications = {}
     for stock in members:
         if stock in weekly_styles:
             row = weekly_styles[stock].copy()
+        elif stock in rejected:
+            raw = risk.get(stock, {})
+            row = dict(
+                raw,
+                symbol=stock,
+                style=None,
+                style_label=None,
+                data_status="DATA_PENDING",
+                downside_beta_percentile=None,
+                volatility_percentile=None,
+                reference_count=ref_count_eff,
+                required_reference_count=req_ref_eff,
+                eligible_count=len(anchor_eligible),
+                issues=sorted(set(raw.get("issues", ()))),
+                rule_version=style.version,
+            )
         else:
             row = dict(symbol=stock, style=None, style_label=None, data_status="DATA_PENDING",
                        issues=["NEW_MEMBER_AWAITING_WEEKLY_CLASSIFICATION"], rule_version=style.version)
@@ -825,8 +845,8 @@ def build_classified_pool(client, trading_date, data_cutoff, *, pool=POOL, style
             "replay_mode": "bounded_weekly_reconstruction", "replay_weeks": pool.replay_weeks,
             "data_issues": reader.issues, "request_count": reader.requests,
             "parameters": {"pool": asdict(pool), "style": asdict(style), "calibrated": False},
-            "price_method": "close_times_adjustment_factor_inherited_from_agent4_unverified_on_real_panel",
-            "flow_unit_verified": False,
+            "price_method": "close_times_adjustment_factor_verified_on_live_ex_dates",
+            "flow_unit_verified": True,
             "instrument_scope": "CSI500_STOCKS_ONLY",
             "etf_new_positions_allowed": False,
             "dividend_data_status": "DATA_PENDING_NO_AUTHORIZED_DIVIDEND_SOURCE",

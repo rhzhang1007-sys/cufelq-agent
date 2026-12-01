@@ -687,6 +687,9 @@ def build_targets(
 
 UNDER_INVESTED_GAP = 0.05
 MIDWEEK_OVEREXPOSURE_GAP = 0.03
+INITIAL_BUILD_CURRENT_MAX = 0.10           # 开盘总仓位 < 10% 视为空仓/首日启动建仓
+INITIAL_BUILD_HIGH_BUDGET_THRESHOLD = 0.50  # 有效预算 > 50% 视为高预算
+INITIAL_BUILD_FIRST_DAY_FRACTION = 0.60     # 高预算首日先建 60% × effective_budget，次日自动补齐至 100%
 REBALANCE_MODE_PRIORITY: dict[str, int] = {
     "HOLD_ONLY": 0,
     "RISK_ONLY": 1,
@@ -1291,7 +1294,19 @@ def build_premarket_plan(
 
     # 5) 构造盘前目标组合草案（不含盘中实时停牌/涨跌停/方向许可，由第三部分二次校验）
     eligible_set = set(eligible)
-    turn_fraction = float(params["turn_fraction"]) if params["turn_fraction"] is not None else 1.0
+    if params["turn_fraction"] is not None:
+        turn_fraction = float(params["turn_fraction"])
+    elif (
+        mode == "FULL"
+        and current_total_weight < INITIAL_BUILD_CURRENT_MAX
+        and eff_budget > INITIAL_BUILD_HIGH_BUDGET_THRESHOLD
+    ):
+        # 已确认业务规则：高预算（>50%）首日先建 60% × effective_budget，次日自动补齐至 100%；
+        # 弱市预算（≤50%）保持 turn_fraction=1.0 一日建到位。
+        turn_fraction = INITIAL_BUILD_FIRST_DAY_FRACTION
+        init_issues.append(f"INITIAL_HIGH_BUDGET_STAGED_BUILD:{turn_fraction:.2f}")
+    else:
+        turn_fraction = 1.0
     category_caps_eff = dict(plan_category_caps) if plan_category_caps else dict(
         CATEGORY_CAP.get(market_regime or "FLAT", CATEGORY_CAP["FLAT"])
     )

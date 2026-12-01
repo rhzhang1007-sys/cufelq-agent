@@ -127,6 +127,29 @@ class V11SplitModulesTest(unittest.TestCase):
         self.assertEqual(issues["688001"], "NON_MAINBOARD_EXCLUDED")
         self.assertEqual(issues["600002"], "ST_EXCLUDED")
 
+    def test_style_reference_coverage_uses_eligible_denominator_not_raw_csi500(self):
+        # 回归测试（2026-12-01 真库实测发现）：中证 500 含约 30% 创业板/科创板，
+        # mainboard_only=True 剔除后，分类 80% 参照覆盖分母须为合格主板股而非全量 500。
+        from submission.stock_pool import build_classified_pool
+
+        data = FixtureData(10)
+        # 将其中 3 只（30%）改为创业板 300xxx，剩余 7 只为主板 600xxx
+        rename = {data.symbols[i]: f"300{i:03d}" for i in range(7, 10)}
+        for key, df in list(data.frames.items()):
+            if "symbol" in df.columns:
+                df = df.copy()
+                df["symbol"] = df["symbol"].replace(rename)
+                data.frames[key] = df
+        pool_cfg = replace(POOL, expected_members=10, target_size=4, reserve_size=3, buffer_rank=6)
+        style_cfg = replace(STYLE, min_reference_count=5, min_reference_fraction=0.80)
+        res = build_classified_pool(data, date(2026, 11, 20), AS_OF, pool=pool_cfg, style=style_cfg)
+        self.assertEqual(len(res["eligible"]), 7)
+        ready_mainboard = [s for s in res["eligible"] if res["classifications"][s]["data_status"] == "READY"]
+        self.assertEqual(len(ready_mainboard), 7)
+        for s in rename.values():
+            self.assertEqual(res["classifications"][s]["data_status"], "DATA_PENDING")
+            self.assertIn("NON_MAINBOARD_EXCLUDED", res["classifications"][s]["issues"])
+
     def test_csmar_fundamentals_ttm_and_no_lookahead(self):
         data = _add_v11_fixture_tables(FixtureData(6))
         fdf, issues = build_csmar_fundamentals(
@@ -151,6 +174,13 @@ class V11SplitModulesTest(unittest.TestCase):
         )
         self.assertTrue(math.isnan(float(fdf_missing.loc["600001", "roe_clean"])))
         self.assertTrue(any("REPORT_AVAILABLE_AT_MISSING" in x for x in miss_issues["600001"]))
+
+        # 线上实盘传入可信首次采集时间 first_observed_at=AS_OF 时，缺失 DeclareDate 的已发布快照可正常计算 ROE
+        fdf_live, _ = build_csmar_fundamentals(
+            data.frames[BALANCE_RESOURCE], inc_no_decl, data.frames[CASHFLOW_RESOURCE],
+            data.symbols, AS_OF, first_observed_at=AS_OF,
+        )
+        self.assertAlmostEqual(float(fdf_live.loc["600001", "roe_clean"]), 2.0, places=4)
 
     def test_industry_neutralization_and_missing_factor_renormalization(self):
         vals = {f"60000{i}": float(i) for i in range(6)}

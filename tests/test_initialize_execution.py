@@ -463,13 +463,42 @@ class InitializeExecutionTest(unittest.TestCase):
 
         plan = _make_plan(is_weekly_rebalance_day=True, effective_budget=0.80)
         plan.adv_20d_json = json.dumps(adv, sort_keys=True)
-        # 1000 万元账户空仓启动
+        # 1000 万元账户空仓启动（预算 0.80 > 0.50，首日自动 60% 分批建仓，600002 进一步受 1% POV 限制 <= 0.02）
         ctx = _make_context(equity=10_000_000.0, cash=10_000_000.0, positions={})
         state = Agent().initialize_execution(ctx, plan)
         self.assertNotIn("600001", state.draft_target_weights)
         self.assertIn("LIQUIDITY_LOW_ADV_NO_INCREASE:600001", state.init_issues)
         self.assertLessEqual(state.draft_target_weights.get("600002", 0.0), 0.02 + 1e-5)
         self.assertTrue(any(x.startswith("LIQUIDITY_ADV_CAP:600002:") for x in state.init_issues))
+
+    def test_initial_high_budget_staged_build_day1_60pct_day2_full_and_low_budget_one_shot(self):
+        agent = Agent()
+        # 1) 高预算（0.80 > 0.50）首日空仓 -> 自动按 0.60 建仓至约 0.48
+        plan_high = _make_plan(is_weekly_rebalance_day=True, effective_budget=0.80)
+        ctx_day1 = _make_context(equity=1_000_000.0, cash=1_000_000.0, positions={})
+        s1 = agent.initialize_execution(ctx_day1, plan_high)
+        self.assertAlmostEqual(s1.turn_fraction, 0.60, places=5)
+        self.assertIn("INITIAL_HIGH_BUDGET_STAGED_BUILD:0.60", s1.init_issues)
+        self.assertAlmostEqual(sum(s1.draft_target_weights.values()), 0.48, delta=0.02)
+
+        # 2) 次日（即使周中静默日）已持仓 0.48 >= 0.10 且 < 0.80 - 0.05 -> 触发 FULL 且 turn_fraction=1.0 补齐至 0.80
+        day2_positions = {
+            sym: _make_position(sym, quantity=round(w * 1_000_000.0 / 10.0), mark_price=10.0, weight=w, sellable_quantity=round(w * 1_000_000.0 / 10.0))
+            for sym, w in s1.draft_target_weights.items()
+        }
+        plan_day2 = _make_plan(is_weekly_rebalance_day=False, effective_budget=0.80)
+        ctx_day2 = _make_context(equity=1_000_000.0, positions=day2_positions)
+        s2 = agent.initialize_execution(ctx_day2, plan_day2)
+        self.assertEqual(s2.rebalance_mode, "FULL")
+        self.assertIn("INITIAL_OR_UNDERINVESTED_BUILD", s2.mode_reasons)
+        self.assertAlmostEqual(s2.turn_fraction, 1.0, places=5)
+        self.assertAlmostEqual(sum(s2.draft_target_weights.values()), 0.80, delta=0.02)
+
+        # 3) 弱市低预算（0.40 <= 0.50）首日空仓 -> 一日直接建到位（turn_fraction=1.0）
+        plan_low = _make_plan(is_weekly_rebalance_day=True, market_regime="DOWN", effective_budget=0.40)
+        s_low = agent.initialize_execution(ctx_day1, plan_low)
+        self.assertAlmostEqual(s_low.turn_fraction, 1.0, places=5)
+        self.assertAlmostEqual(sum(s_low.draft_target_weights.values()), 0.40, delta=0.02)
 
 
 if __name__ == "__main__":

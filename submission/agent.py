@@ -598,6 +598,7 @@ def feedback_text(plan: Plan) -> str:
     news_exits = json.loads(plan.news_exit_json) if plan.news_exit_json else []
     news_watches = json.loads(plan.news_watch_json) if plan.news_watch_json else []
     news_cov = json.loads(plan.news_coverage_json) if plan.news_coverage_json else {}
+    adv_map = json.loads(plan.adv_20d_json) if plan.adv_20d_json else {}
     lines = [
         "# 夜间研究报告（V11 股池 + 因子 + 新闻 + 市场预算）",
         "",
@@ -608,9 +609,9 @@ def feedback_text(plan: Plan) -> str:
         f"- 市场状态：{plan.market_regime or '待补'}（前日：{plan.prev_market_regime or '—'}，过热限仓：{plan.overheat_cap_tag}）",
         f"- 连续仓位预算：{plan.effective_budget:.1%}（原始：{plan.raw_budget:.1%}）；单股上限：{plan.stock_cap:.0%}；最多持仓：{plan.max_names} 只；行业限额：{'已启用' if plan.industry_limits_applied else '未启用（平台无个股申万行业映射）'}",
         f"- 新闻覆盖：短窗口可见 {news_cov.get('visible_documents', 0)} 篇，匹配 {news_cov.get('matching_documents', 0)} 篇，LLM回执 {news_cov.get('llm_acknowledged_documents', 0)} 篇（接力跳过 {news_cov.get('carried_over_skipped_documents', 0)} 篇），规则扫描 {news_cov.get('rule_scanned_documents', 0)} 篇，正文降级日 {len(news_cov.get('body_degraded_dates') or [])} 天；长窗口风险扫描 {news_cov.get('long_risk_scanned_days', 0)} 天命中 {news_cov.get('long_risk_candidate_hits', 0)} 条（补拉正文 {len(news_cov.get('long_risk_body_days') or [])} 天）",
-        f"- 合并风控触发：仓位受限/止损 {len(risk_caps)} 只，禁止新增 {len(no_inc)} 只，新闻极端退出 {len(news_exits)} 只，新闻观察 {len(news_watches)} 只。",
+        f"- 合并风控触发：仓位受限/止损 {len(risk_caps)} 只，禁止新增/冷却 {len(no_inc)} 只，新闻极端退出 {len(news_exits)} 只，新闻观察 {len(news_watches)} 只；20日ADV覆盖 {len(adv_map)} 只。",
         f"- 分类行情截至 {plan.style_price_date}；两分位均≤{plan.defensive_threshold:.0%}为相对防御型，任一≥{plan.high_risk_threshold:.0%}为高风险型。",
-        "- 当前阶段说明：盘中执行尚未接入，当前盘中保持 HOLD；若需人工覆写请在 08:30 前上传 parameters.json。",
+        "- 当前阶段说明：第一部分夜间研究与第二部分开盘前初始化均已接入；第三部分盘中执行待接入（当前盘中保持 HOLD）；若需人工覆写请在 08:30 前上传 parameters.json。",
         "",
     ]
     if plan.ranked_symbols:
@@ -701,10 +702,16 @@ class Agent(ArenaAgent):
         extra_issues: list[str] = []
         panels: dict = {}
         # 0) CSMAR 三表按需单次加载器：供股池高质量豁免/ROE补齐 与 V11 基本面因子共用
+        # 2026-12-01 学校全库实测（22438行合并A表）：DeclareDate 仅 0.1%~0.8% 非空；
+        # 线上实盘中 context.data 本身按 data_cutoff 做物理快照截断，故将 data_cutoff 作为可信首次采集时间传入，
+        # 既不回填季末/法定截止日，又避免线上 roe/cfoa 覆盖率归零（离线历史回测仍默认 first_observed_at=None）。
         def _load_fundamentals(members):
             try:
                 fdf, _, f_data_issues = fetch_csmar_fundamentals(
-                    context.data, members, context.data_cutoff,
+                    context.data,
+                    members,
+                    context.data_cutoff,
+                    first_observed_at=context.data_cutoff,
                 )
                 extra_issues.extend(f_data_issues[:20])
                 return fdf
