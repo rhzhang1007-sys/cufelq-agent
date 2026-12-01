@@ -1,0 +1,20 @@
+# 本项目已验证的依赖版本；先从课程渠道放置 vendor/student-pack。
+./vendor/student-pack/wheels/arena_sdk-0.2.7-py3-none-any.whl
+./vendor/student-pack/wheels/arena_remote_experimental-0.0.1-py3-none-any.whl
+annotated-types==0.8.0
+anyio==4.16.0
+certifi==2026.10.23
+h11==0.16.0
+httpcore==1.0.9
+httpx==0.28.1
+idna==3.20
+numpy==2.5.4
+pandas==2.3.3
+pydantic==2.14.3
+pydantic_core==2.50.4
+python-dateutil==4.0.0
+python-dotenv==1.2.4
+pytz==2026.6
+typing-inspection==0.4.5
+typing_extensions==4.16.0
+tzdata==2026.6

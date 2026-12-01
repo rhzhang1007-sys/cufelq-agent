@@ -218,3 +218,26 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# CUFEL-Q* 本机授权数据、运行时和秘密，不进入远程仓库
+.env.*
+!.env.example
+!.env.*.example
+/data/
+/output/
+/out/
+/results/
+/tmp/
+/vendor/
+/student-pack-*/
+/wheels/
+*.whl
+/local/
+/.cufel/
+*.key
+*.pem
+ca.crt
+/submission*.zip
+/submission/*.zip
+/.vscode/
+.DS_Store

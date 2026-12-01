@@ -1,0 +1,4 @@
+# 从课程渠道取得完整学生包，放到 vendor/student-pack 后安装。
+./vendor/student-pack/wheels/arena_sdk-0.2.7-py3-none-any.whl
+./vendor/student-pack/wheels/arena_remote_experimental-0.0.1-py3-none-any.whl
+python-dotenv>=1.0,<2
