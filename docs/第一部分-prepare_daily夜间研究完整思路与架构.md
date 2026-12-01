@@ -44,7 +44,7 @@ flowchart TD
     C --> U
     E --> F["7. V11 多因子全域分位打分<br/>low_vol / amt_cv / rev_20 / rel_amt / roe / cfoa"]
     M --> F
-    U --> R["8. 共同排名：综合分 = V11因子分 + 0.30 × 新闻分"]
+    U --> R["8. 共同排名：综合分 = V11因子分 + 0.15 × 新闻分"]
     F --> R
     NS --> R
     E --> TR["9. 个股技术风控<br/>20日回撤≥15%且破MA20→清仓；5日涨≥15%→禁加"]
@@ -185,6 +185,6 @@ flowchart TD
 第一部分夜间运行结束后，冻结写入 `DailyPlan`（严格满足 SDK 单集合 ≤ 256 项、单字符串 ≤ 512 KiB）：
 - **范围、节奏与分类**：`eligible_csv`（约 500 只）、`base_pool`（W）、`event_candidates`（C）、`daily_research_universe`（W+C）、`weekly_anchor_date`、`is_weekly_rebalance_day`（周更调仓日 / 周中静默观察日标志）、`styles_by_symbol_json`（全量 500 只分类状态，供开盘前查任意老仓）。
 - **市场与预算**：`market_regime`、`prev_market_regime`、`regime_tightened`、`effective_budget`、`category_caps`、`stock_cap`、`max_names`、`keep_rank`、`drift_band`。
-- **融合排名**：`ranked_symbols`、`factor_scores`、`news_scores`、`composite_scores`（`因子分 + 0.30 × 新闻分`）、`all_scores_json`（全量 500 只综合分，供开盘前查掉出 W+C 的老仓）。
-  > *注：V11 因子分为 `[0, 1]` 截面分位尺度，与旧 zscore 尺度不同；当前 `0.30` 沿用团队试验约定，后续真实历史回放时需按实际分布校准新闻调整权重。*
+- **融合排名**：`ranked_symbols`、`factor_scores`、`news_scores`、`composite_scores`（`因子分 + 0.15 × 新闻分`）、`all_scores_json`（全量 500 只综合分，供开盘前查掉出 W+C 的老仓）。
+  > *注：V11 因子分为 `[0, 1]` 截面分位尺度，与旧 zscore 尺度不同；已按尺度对齐调整为 `0.15`，后续真实历史回放时仍需按实际分布与含费用表现复核。*
 - **合并风控**：`risk_caps_json`（技术止损 ∩ 新闻限仓）、`no_increase_json`（技术过热 ∪ 新闻禁加）、`news_exit_json`（新闻极端退出）、`news_watch_json`（观察名单）。

@@ -94,7 +94,7 @@ class NewsRiskPolicy:
 
 @dataclass(frozen=True)
 class IntegrationPolicy:
-    news_adjustment_cap_z: float = 0.30
+    news_adjustment_cap_z: float = 0.15
     research_top_k: int = 50
 
 

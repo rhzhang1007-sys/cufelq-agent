@@ -231,7 +231,7 @@ def compute_moneyflow_factors(
     eligible: list[str] | tuple[str, ...],
     *,
     flow_days: int = 20,
-    flow_unit_scale: float = 1.0,
+    flow_unit_scale: float = 10000.0,
 ) -> tuple[dict[str, float], dict[str, float]]:
     """从学校 market.stock.moneyflow_daily 计算 20 日资金流强度与大单稳定性。"""
     total_ratio: dict[str, float] = {}
@@ -729,12 +729,12 @@ def combine_with_news(
     factor_scores: dict[str, float],
     news_scores: dict[str, float] | None = None,
     *,
-    news_weight: float = 0.30,
+    news_weight: float = 0.15,
 ) -> dict[str, float]:
     """将因子分与新闻分 [-1, 1] 合成；严格拒绝旧百分制新闻分。
 
-    注意：V11 因子分为截面分位加权尺度 [0, 1]，与旧 zscore 尺度不同，
-    正式接入新闻前须按实际分布校准 news_weight。
+    注意：V11 因子分为截面分位加权尺度 [0, 1]，当前默认 news_weight=0.15，
+    后续仍需在真实历史样本上做含费用回放校验。
     """
     news_scores = news_scores or {}
     combined: dict[str, float] = {}

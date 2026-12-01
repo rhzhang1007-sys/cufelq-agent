@@ -1,5 +1,5 @@
-"""CUFEL-Q* 主 Agent（第一部分夜间研究已完整接入 A12 V11 股池分类、多因子、统一新闻与市场预算/风控；
-第二部分开盘前初始化与第三部分盘中下单待接入，当前盘中保持 HOLD）。
+"""CUFEL-Q* 主 Agent（第一部分夜间研究与第二部分开盘前初始化均已接入 A12 V11 股池分类、
+多因子、统一新闻、市场预算与盘前组合草案；第三部分盘中下单待接入，当前盘中保持 HOLD）。
 """
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from pathlib import Path
 import pandas as pd
 from pydantic import Field
 from arena_sdk.agent import ArenaAgent, ExecutionContext, ExecutionInitializationContext, StrategyContext
-from arena_sdk.exchange import PLANNING_FEEDBACK_PATH, PLANNING_MESSAGE_PATH
+from arena_sdk.exchange import INITIALIZATION_PARAMETERS_PATH, PLANNING_FEEDBACK_PATH, PLANNING_MESSAGE_PATH
 from arena_sdk.execution import ExecutionResult
 from arena_sdk.market import MarketUpdateBatch
 from arena_sdk.payload import ArenaStruct, DailyPlan, ExecutionState
@@ -38,6 +38,8 @@ if __package__:
         MAX_NAMES,
         PORTFOLIO_VERSION,
         STOCK_CAP,
+        build_premarket_plan,
+        compute_adv_20d,
         compute_stock_risk_controls,
         resolve_market_state,
     )
@@ -63,6 +65,8 @@ else:  # arena selfcheck 直接从 submission 目录加载 agent.py
         MAX_NAMES,
         PORTFOLIO_VERSION,
         STOCK_CAP,
+        build_premarket_plan,
+        compute_adv_20d,
         compute_stock_risk_controls,
         resolve_market_state,
     )
@@ -163,10 +167,11 @@ class Plan(DailyPlan):
     news_watch_json: str = "[]"
     news_carryover_json: str = "{}"
 
-    # 合并后的单股风控（技术风控 ∩ 新闻硬风控，紧凑 JSON 避免超 256 项限制）
+    # 合并后的单股风控与流动性参照（技术风控 ∩ 新闻硬风控，紧凑 JSON 避免超 256 项限制）
     risk_caps_json: str = "{}"
     no_increase_json: str = "[]"
     risk_reasons_json: str = "{}"
+    adv_20d_json: str = "{}"
 
     # 状态与边界声明
     portfolio_ready: bool = False
@@ -178,13 +183,69 @@ class Plan(DailyPlan):
 
 
 class State(ExecutionState):
-    observations: int = 0
+    # 1) 研究衔接与当日生效执行配置
+    schema_version: str = "v11-execution-state-v1"
+    initialized_at: datetime | None = None
+    trading_date: str = ""
     research_status: str = "RESEARCH_DATA_PENDING"
     portfolio_ready: bool = False
     news_integrated: bool = False
     is_weekly_rebalance_day: bool = False
     market_regime: str | None = None
+    trading_enabled: bool = False
+    rebalance_mode: str = "HOLD_ONLY"
+    mode_reasons: list[str] = Field(default_factory=list)
+    has_actionable_delta: bool = False
     effective_budget: float = 0.0
+    dd_cap: float = 1.0
+    effective_tightened: bool = False
+    turn_fraction: float = 1.0
+    category_caps: dict[str, float] = Field(default_factory=dict)
+    require_category: bool = True
+    max_names: int = MAX_NAMES
+    keep_rank: int = KEEP_RANK
+    stock_cap: float = STOCK_CAP
+    drift_band: float = DRIFT_BAND
+    max_rebalances_today: int = 0
+    remaining_rebalances_at_init: int = 0
+    min_interval_minutes: int = 0
+    decision_interval_minutes: int = 5
+    applied_overrides: list[str] = Field(default_factory=list)
+    ignored_overrides: list[str] = Field(default_factory=list)
+    init_issues: list[str] = Field(default_factory=list)
+
+    # 2) 开盘账户快照与老仓诊断
+    opening_equity: float = 0.0
+    opening_nav: float = 0.0
+    opening_cash: float = 0.0
+    opening_cash_weight: float = 1.0
+    opening_positions: dict[str, float] = Field(default_factory=dict)
+    locked_weights: dict[str, float] = Field(default_factory=dict)
+    out_of_universe_positions: list[str] = Field(default_factory=list)
+    missing_style_positions: list[str] = Field(default_factory=list)
+    pending_exit_symbols: list[str] = Field(default_factory=list)
+
+    # 3) 盘前目标组合草案与合并风控（大集合走紧凑 JSON，避免突破 256 项上限）
+    draft_target_weights: dict[str, float] = Field(default_factory=dict)
+    draft_reasons: dict[str, str] = Field(default_factory=dict)
+    effective_risk_caps_json: str = "{}"
+    effective_no_increase_json: str = "[]"
+    effective_exits_json: str = "[]"
+
+    # 4) 预留给第三部分 on_market_update 的盘中追踪状态
+    observations: int = 0
+    first_decision_at: datetime | None = None
+    day_rebalance_done: bool = False
+    rebalance_submitted_count: int = 0
+    rebalance_executed_count: int = 0
+    rebalance_rejected_count: int = 0
+    last_submitted_weights: dict[str, float] = Field(default_factory=dict)
+    last_executed_weights: dict[str, float] = Field(default_factory=dict)
+    last_feedback_status: str | None = None
+    last_rejection_code: str | None = None
+    gaps_seen: int = 0
+    suspensions_seen: int = 0
+    last_closes: dict[str, float] = Field(default_factory=dict)
 
 
 def get_eligible(plan: Plan) -> list[str]:
@@ -200,6 +261,27 @@ def _read_optional_planning_message() -> str:
         return path.read_text(encoding="utf-8").strip()[:65536]
     except OSError:
         return ""
+
+
+def _read_optional_init_parameters() -> str | None:
+    path = Path(INITIALIZATION_PARAMETERS_PATH)
+    if not path.is_file():
+        return None
+    try:
+        # 平台 JSON 上限 256 KiB；按不受信任数据传给 portfolio.parse_initialization_parameters。
+        return path.read_text(encoding="utf-8")[:262144]
+    except OSError:
+        return None
+
+
+def _parse_plan_json(raw: object, fallback):
+    if not isinstance(raw, str) or not raw:
+        return fallback
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, type(fallback)) else fallback
+    except Exception:
+        return fallback
 
 
 def _benchmark_close_series(benchmark: pd.DataFrame | None) -> pd.Series:
@@ -275,6 +357,7 @@ def to_plan(
     factor_result: dict | None = None,
     news_study: dict | None = None,
     stock_risk: tuple[dict[str, float], set[str], dict[str, list[str]]] | None = None,
+    adv_20d: dict[str, float] | None = None,
     generated_at: datetime | None = None,
     planning_note: str = "",
     extra_issues: list[str] | None = None,
@@ -501,6 +584,7 @@ def to_plan(
         risk_caps_json=risk_caps_json,
         no_increase_json=no_increase_json,
         risk_reasons_json=risk_reasons_json,
+        adv_20d_json=_compact_json({str(s): round(float(v), 2) for s, v in sorted((adv_20d or {}).items())}),
         portfolio_ready=portfolio_ready,
         news_integrated=news_integrated,
         category_limits_applied=category_limits_applied,
@@ -707,11 +791,12 @@ class Agent(ArenaAgent):
         )
         extra_issues.append("INDUSTRY_MAPPING_UNAVAILABLE_FALLBACK_GLOBAL_RANK")
 
-        # 5) 个股技术风控（覆盖 eligible 全域，便于开盘前同时检查老持仓与 W+C）
+        # 5) 个股技术风控（含 7 日止损冷却期）与 20 日日均成交额（元，供开盘前流动性冲击护栏使用）
         overheat_5d = float((market_state.get("exec_params") or {}).get("overheat", 0.15))
         stock_risk = compute_stock_risk_controls(
             close_mat, high_mat, eligible, overheat_5d=overheat_5d,
         )
+        adv_20d = compute_adv_20d(amt_mat, eligible)
 
         return to_plan(
             result,
@@ -719,19 +804,144 @@ class Agent(ArenaAgent):
             factor_result=factor_result,
             news_study=news_study,
             stock_risk=stock_risk,
+            adv_20d=adv_20d,
             generated_at=context.run_time,
             planning_note=planning_note,
             extra_issues=extra_issues,
         )
 
     def initialize_execution(self, context: ExecutionInitializationContext, plan: DailyPlan) -> ExecutionState:
-        return State(
-            research_status=plan.status,
-            portfolio_ready=getattr(plan, "portfolio_ready", False),
-            news_integrated=getattr(plan, "news_integrated", False),
-            is_weekly_rebalance_day=getattr(plan, "is_weekly_rebalance_day", False),
+        # 最外层兜底：任何未预期异常也返回 trading_enabled=False 的合法 State，确保 09:25 绝不初始化失败。
+        try:
+            return self._initialize_execution(context, plan)
+        except Exception as exc:
+            return State(
+                initialized_at=getattr(context, "run_time", None),
+                trading_date=context.trading_date.isoformat() if hasattr(context, "trading_date") else "",
+                research_status=str(getattr(plan, "status", "RESEARCH_DATA_PENDING")),
+                portfolio_ready=bool(getattr(plan, "portfolio_ready", False)),
+                news_integrated=bool(getattr(plan, "news_integrated", False)),
+                is_weekly_rebalance_day=bool(getattr(plan, "is_weekly_rebalance_day", False)),
+                market_regime=getattr(plan, "market_regime", None),
+                trading_enabled=False,
+                rebalance_mode="HOLD_ONLY",
+                mode_reasons=["INIT_EXECUTION_UNEXPECTED_ERROR"],
+                init_issues=[f"INIT_EXECUTION_UNEXPECTED_ERROR:{type(exc).__name__}"],
+            )
+
+    def _initialize_execution(self, context: ExecutionInitializationContext, plan: DailyPlan) -> State:
+        eligible = get_eligible(plan) if hasattr(plan, "eligible_csv") else []
+        styles_raw = _parse_plan_json(getattr(plan, "styles_by_symbol_json", "{}"), {})
+        styles_map: dict[str, str | None] = {}
+        for sym, meta in styles_raw.items():
+            if isinstance(meta, dict):
+                styles_map[str(sym)] = meta.get("style") if meta.get("data_status") == "READY" else None
+            elif isinstance(meta, str) or meta is None:
+                styles_map[str(sym)] = meta
+
+        # 优先取全量 500 只综合分（方便兼容老仓查分），若缺失回退至 composite_scores
+        scores_map: dict[str, float] = {}
+        all_scores_raw = _parse_plan_json(getattr(plan, "all_scores_json", "{}"), {})
+        for sym, val in all_scores_raw.items():
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                scores_map[str(sym)] = float(val)
+        for sym, val in (getattr(plan, "composite_scores", None) or {}).items():
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                scores_map[str(sym)] = float(val)
+
+        plan_risk_caps_raw = _parse_plan_json(getattr(plan, "risk_caps_json", "{}"), {})
+        plan_risk_caps = {
+            str(sym): float(val)
+            for sym, val in plan_risk_caps_raw.items()
+            if isinstance(val, (int, float)) and not isinstance(val, bool)
+        }
+        plan_no_increase = [
+            str(s) for s in _parse_plan_json(getattr(plan, "no_increase_json", "[]"), [])
+            if isinstance(s, str)
+        ]
+        plan_news_exits = [
+            str(s) for s in _parse_plan_json(getattr(plan, "news_exit_json", "[]"), [])
+            if isinstance(s, str)
+        ]
+        adv_20d_raw = _parse_plan_json(getattr(plan, "adv_20d_json", "{}"), {})
+        adv_20d_map = {
+            str(sym): float(val)
+            for sym, val in adv_20d_raw.items()
+            if isinstance(val, (int, float)) and not isinstance(val, bool)
+        }
+
+        raw_params = _read_optional_init_parameters()
+        premarket = build_premarket_plan(
+            account=context.account,
+            rebalance_policy=context.rebalance_policy,
+            plan_portfolio_ready=bool(getattr(plan, "portfolio_ready", False)),
+            plan_news_integrated=bool(getattr(plan, "news_integrated", False)),
+            plan_news_status=str(getattr(plan, "news_status", "NEWS_NOT_RUN")),
+            is_weekly_rebalance_day=bool(getattr(plan, "is_weekly_rebalance_day", False)),
             market_regime=getattr(plan, "market_regime", None),
-            effective_budget=getattr(plan, "effective_budget", 0.0),
+            plan_effective_budget=float(getattr(plan, "effective_budget", 0.0)),
+            plan_tightened=bool(getattr(plan, "regime_tightened", False)),
+            eligible=eligible,
+            research_universe=tuple(getattr(plan, "daily_research_universe", ())),
+            scores=scores_map,
+            styles=styles_map,
+            plan_category_caps=dict(getattr(plan, "category_caps", None) or {}),
+            plan_risk_caps=plan_risk_caps,
+            plan_no_increase=plan_no_increase,
+            plan_news_exits=plan_news_exits,
+            max_names=int(getattr(plan, "max_names", MAX_NAMES)),
+            keep_rank=int(getattr(plan, "keep_rank", KEEP_RANK)),
+            stock_cap=float(getattr(plan, "stock_cap", STOCK_CAP)),
+            drift_band=float(getattr(plan, "drift_band", DRIFT_BAND)),
+            raw_parameters_json=raw_params,
+            require_category=True,
+            adv_20d=adv_20d_map,
+        )
+
+        decision_interval = int(getattr(getattr(context, "schedule", None), "decision_interval_minutes", 5))
+        return State(
+            initialized_at=context.run_time,
+            trading_date=context.trading_date.isoformat(),
+            research_status=str(getattr(plan, "status", "RESEARCH_DATA_PENDING")),
+            portfolio_ready=bool(getattr(plan, "portfolio_ready", False)),
+            news_integrated=bool(getattr(plan, "news_integrated", False)),
+            is_weekly_rebalance_day=bool(getattr(plan, "is_weekly_rebalance_day", False)),
+            market_regime=getattr(plan, "market_regime", None),
+            trading_enabled=bool(premarket["trading_enabled"]),
+            rebalance_mode=str(premarket["rebalance_mode"]),
+            mode_reasons=list(premarket["mode_reasons"]),
+            has_actionable_delta=bool(premarket["has_actionable_delta"]),
+            effective_budget=float(premarket["effective_budget"]),
+            dd_cap=float(premarket["dd_cap"]),
+            effective_tightened=bool(premarket["effective_tightened"]),
+            turn_fraction=float(premarket["turn_fraction"]),
+            category_caps=dict(premarket["category_caps"]),
+            require_category=bool(premarket["require_category"]),
+            max_names=int(premarket["max_names"]),
+            keep_rank=int(premarket["keep_rank"]),
+            stock_cap=float(premarket["stock_cap"]),
+            drift_band=float(premarket["drift_band"]),
+            max_rebalances_today=int(premarket["max_rebalances_today"]),
+            remaining_rebalances_at_init=int(premarket["remaining_rebalances_at_init"]),
+            min_interval_minutes=int(premarket["min_interval_minutes"]),
+            decision_interval_minutes=decision_interval,
+            applied_overrides=list(premarket["applied_overrides"]),
+            ignored_overrides=list(premarket["ignored_overrides"]),
+            init_issues=list(premarket["init_issues"]),
+            opening_equity=float(premarket["opening_equity"]),
+            opening_nav=float(premarket["opening_nav"]),
+            opening_cash=float(premarket["opening_cash"]),
+            opening_cash_weight=float(premarket["opening_cash_weight"]),
+            opening_positions=dict(premarket["opening_positions"]),
+            locked_weights=dict(premarket["locked_weights"]),
+            out_of_universe_positions=list(premarket["out_of_universe_positions"]),
+            missing_style_positions=list(premarket["missing_style_positions"]),
+            pending_exit_symbols=list(premarket["pending_exit_symbols"]),
+            draft_target_weights=dict(premarket["draft_target_weights"]),
+            draft_reasons=dict(premarket["draft_reasons"]),
+            effective_risk_caps_json=_compact_json(premarket["effective_risk_caps"]),
+            effective_no_increase_json=_compact_json(premarket["effective_no_increase"]),
+            effective_exits_json=_compact_json(premarket["effective_exits"]),
         )
 
     def on_market_update(

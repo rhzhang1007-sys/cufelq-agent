@@ -7,6 +7,7 @@ prepare_daily / initialize_execution / on_market_update 复用。
 """
 from __future__ import annotations
 
+import json
 import math
 import pandas as pd
 
@@ -46,10 +47,16 @@ INDEX_OVERHEAT_CAP_HARD = 0.65
 
 ENABLE_PORTFOLIO_DD_GUARD = True
 DD_PEAK_WINDOW = 120
+DEFAULT_INITIAL_NAV = 1.0
 PORTFOLIO_DD_SOFT = 0.10
 PORTFOLIO_DD_SOFT_CAP = 0.75
 PORTFOLIO_DD_HARD = 0.15
 PORTFOLIO_DD_HARD_CAP = 0.60
+
+ENABLE_LIQUIDITY_GUARD = True
+ADV_LOOKBACK_DAYS = 20
+MAX_ORDER_ADV_PARTICIPATION = 0.01  # 单日单股计划买入额不超过 20 日日均成交额（元）的 1%
+MIN_ADV_YUAN = 10_000_000.0         # 20 日日均成交额低于 1000 万元时禁止新增买入
 
 ENABLE_ATTACK_CONSTRAINTS = False
 RAISE_STANDARD_CAP_TO_BUDGET = False
@@ -86,6 +93,7 @@ SHOCK_LOSS = 0.08
 EXTREME_SHOCK_LOSS = 0.10
 
 STOCK_DD_CUT = 0.15
+STOCK_STOP_COOLDOWN_DAYS = 7  # 止损后冷却 7 个交易日，防止反转因子 rev_20 立即买回（Whipsaw）
 STOCK_OVERHEAT_5D = 0.15
 
 
@@ -248,8 +256,9 @@ def compute_portfolio_dd_cap(
     *,
     enabled: bool = ENABLE_PORTFOLIO_DD_GUARD,
     window: int = DD_PEAK_WINDOW,
+    initial_nav: float = DEFAULT_INITIAL_NAV,
 ) -> float:
-    """组合级滚动高点回撤保险（无全局状态；夜间无净值历史时返回 1.0）。"""
+    """组合级滚动高点回撤保险（无全局状态；即使未传 nav_history，也按 initial_nav=1.0 自动兜底）。"""
     if not enabled:
         return 1.0
     vals = [float(v) for v in (nav_history or ()) if v is not None and math.isfinite(float(v)) and float(v) > 0]
@@ -259,6 +268,8 @@ def compute_portfolio_dd_cap(
         return 1.0
     tail = vals[-window:]
     peak = max(tail)
+    if initial_nav is not None and math.isfinite(float(initial_nav)) and float(initial_nav) > 0:
+        peak = max(peak, float(initial_nav))
     now = tail[-1]
     dd = 1.0 - now / peak if peak > 0 else 0.0
     if dd >= PORTFOLIO_DD_HARD:
@@ -392,11 +403,13 @@ def compute_stock_risk_controls(
     *,
     stock_dd_cut: float = STOCK_DD_CUT,
     overheat_5d: float = STOCK_OVERHEAT_5D,
+    cooldown_days: int = STOCK_STOP_COOLDOWN_DAYS,
 ) -> tuple[dict[str, float], set[str], dict[str, list[str]]]:
-    """基于已收盘复权行情面板计算个股技术风控（无聚宽依赖）。
+    """基于已收盘复权行情面板计算个股技术风控（无状态，含止损后冷却期）。
 
-    规则（A12）：
-      - 20 日高点回撤 >= stock_dd_cut(15%) 且收盘 < MA20 -> risk_caps[s] = 0.0（止损退出）
+    规则：
+      - 当日 20 日高点回撤 >= stock_dd_cut(15%) 且收盘 < MA20 -> risk_caps[s] = 0.0 + no_increase（止损退出）
+      - 过去 1..cooldown_days(7) 个交易日内曾触发上述止损条件 -> no_increase（止损冷却期，防止 rev_20 立即买回）
       - 5 日涨幅 >= overheat_5d(15%) -> no_increase（防追高禁加仓）
     """
     risk_caps: dict[str, float] = {}
@@ -409,19 +422,59 @@ def compute_stock_risk_controls(
         if s not in close_mat.columns:
             continue
         c = close_mat[s].dropna()
-        h = high_mat[s].dropna() if (high_mat is not None and s in high_mat.columns) else c
         if len(c) < 20:
             continue
+        if high_mat is not None and s in high_mat.columns:
+            h_aligned = high_mat[s].reindex(c.index).fillna(c)
+        else:
+            h_aligned = c
+
         c_now = float(c.iloc[-1])
         ma20 = float(c.iloc[-20:].mean())
-        peak20 = float(h.iloc[-20:].max()) if len(h) >= 20 else float(c.iloc[-20:].max())
-        if peak20 > 0 and (c_now / peak20 - 1.0) <= -stock_dd_cut and c_now < ma20:
+        peak20 = float(h_aligned.iloc[-20:].max())
+        stopped_today = peak20 > 0 and (c_now / peak20 - 1.0) <= -stock_dd_cut and c_now < ma20
+        if stopped_today:
             risk_caps[s] = 0.0
             reasons.setdefault(s, []).append("TECH_DD_20D_BELOW_MA20")
+        elif cooldown_days > 0:
+            max_offset = min(int(cooldown_days), len(c) - 20)
+            for offset in range(1, max_offset + 1):
+                end = len(c) - offset
+                c_hist = float(c.iloc[end - 1])
+                ma20_hist = float(c.iloc[end - 20 : end].mean())
+                peak20_hist = float(h_aligned.iloc[end - 20 : end].max())
+                if peak20_hist > 0 and (c_hist / peak20_hist - 1.0) <= -stock_dd_cut and c_hist < ma20_hist:
+                    no_increase.add(s)
+                    reasons.setdefault(s, []).append("TECH_DD_STOP_COOLDOWN")
+                    break
+
         if len(c) >= 6 and float(c.iloc[-6]) > 0 and (c_now / float(c.iloc[-6]) - 1.0) >= overheat_5d:
             no_increase.add(s)
             reasons.setdefault(s, []).append("TECH_OVERHEAT_5D")
     return risk_caps, no_increase, reasons
+
+
+def compute_adv_20d(
+    amt_mat: pd.DataFrame | None,
+    symbols: list[str] | tuple[str, ...] | set[str],
+    *,
+    lookback: int = ADV_LOOKBACK_DAYS,
+    min_valid_days: int = 5,
+) -> dict[str, float]:
+    """计算标的近 20 日日均成交额（单位：元，已由真实样例核定 daily_bars.amount 为元）。"""
+    adv: dict[str, float] = {}
+    if amt_mat is None or amt_mat.empty or not symbols:
+        return adv
+    for s in symbols:
+        if s not in amt_mat.columns:
+            continue
+        series = pd.to_numeric(amt_mat[s], errors="coerce").dropna().tail(lookback)
+        valid = series[series > 0]
+        if len(valid) >= min_valid_days:
+            mean_val = float(valid.mean())
+            if math.isfinite(mean_val) and mean_val > 0.0:
+                adv[s] = mean_val
+    return adv
 
 
 # ======================================================================
@@ -489,6 +542,7 @@ def build_targets(
     *,
     require_category: bool = True,
     require_industry: bool | None = None,
+    allow_topup: bool = True,
 ) -> tuple[dict[str, float], dict[str, str]]:
     """生成完整目标权重字典与逐股原因。
 
@@ -547,7 +601,8 @@ def build_targets(
         if sum(targets.values()) >= eff_budget - 1e-4:
             break
         if (require_category and not styles.get(s)) or (require_industry and not industries.get(s)):
-            reasons[s] = "DATA_PENDING"
+            if reasons.get(s) != "DATA_PENDING_HOLD":
+                reasons[s] = "DATA_PENDING"
             continue
         base = targets.get(s, 0.0)
         if not base and sum(1 for w in targets.values() if w > 1e-10) >= max_names:
@@ -589,8 +644,9 @@ def build_targets(
                 targets[s] = w
                 reasons[s] = "DRIFT_BAND"
 
-    # 预算补足（BUDGET_TOPUP）：修复 A12 漏检 no_increase 与 risk_caps[s] 单股风险上限的问题。
-    if can_buy_set and sum(targets.values()) < eff_budget - 0.02:
+    # 预算补足（BUDGET_TOPUP）：修复 A12 漏检 no_increase 与 risk_caps[s] 单股风险上限的问题；
+    # 若存在锁仓待退风险股，allow_topup=False 自动暂停激进补满。
+    if allow_topup and can_buy_set and sum(targets.values()) < eff_budget - 0.02:
         for s in order:
             if sum(targets.values()) >= eff_budget - 1e-4:
                 break
@@ -623,3 +679,740 @@ def build_targets(
                 targets[s] -= excess * (targets[s] - locked.get(s, 0.0)) / adj_sum
 
     return targets, reasons
+
+
+# ======================================================================
+# 五、开盘前初始化（initialize_execution）纯函数：参数校验、账户盘点与草案生成
+# ======================================================================
+
+UNDER_INVESTED_GAP = 0.05
+MIDWEEK_OVEREXPOSURE_GAP = 0.03
+REBALANCE_MODE_PRIORITY: dict[str, int] = {
+    "HOLD_ONLY": 0,
+    "RISK_ONLY": 1,
+    "FULL": 2,
+}
+ALLOWED_INIT_PARAM_KEYS = frozenset({
+    "trading_enabled",
+    "rebalance_mode_override",
+    "max_budget",
+    "budget_scale",
+    "blocked_symbols",
+    "exit_symbols",
+    "symbol_caps",
+    "turn_fraction",
+    "nav_history",
+})
+
+
+def _is_canonical_symbol(value: object) -> bool:
+    return isinstance(value, str) and len(value) == 6 and value.isdigit()
+
+
+def _as_finite_float(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    f = float(value)
+    return f if math.isfinite(f) else None
+
+
+def parse_initialization_parameters(raw_text: str | None) -> dict[str, object]:
+    """解析并白名单校验开盘前冻结的 parameters.json（不受信任数据，只紧不松）。
+
+    绝不因 JSON 损坏、类型错误或非法字段抛出异常；全部违规项记录至 ignored_overrides。
+    """
+    result: dict[str, object] = {
+        "present": False,
+        "valid_json": True,
+        "trading_enabled": None,
+        "rebalance_mode_override": None,
+        "max_budget": None,
+        "budget_scale": None,
+        "blocked_symbols": [],
+        "exit_symbols": [],
+        "symbol_caps": {},
+        "turn_fraction": None,
+        "nav_history": [],
+        "applied_overrides": [],
+        "ignored_overrides": [],
+    }
+    if raw_text is None or not raw_text.strip():
+        return result
+
+    result["present"] = True
+    try:
+        parsed = json.loads(raw_text)
+    except Exception:
+        result["valid_json"] = False
+        result["ignored_overrides"] = ["INVALID_JSON"]
+        return result
+
+    if not isinstance(parsed, dict):
+        result["valid_json"] = False
+        result["ignored_overrides"] = ["ROOT_NOT_OBJECT"]
+        return result
+
+    applied: list[str] = []
+    ignored: list[str] = []
+
+    for key in sorted(parsed):
+        if key not in ALLOWED_INIT_PARAM_KEYS:
+            ignored.append(f"UNKNOWN_KEY:{str(key)[:40]}")
+
+    # 1) trading_enabled: 仅 False 生效（暂停当日交易）；True 为无害声明，不能绕过安全门禁
+    if "trading_enabled" in parsed:
+        val = parsed["trading_enabled"]
+        if isinstance(val, bool):
+            result["trading_enabled"] = val
+            if val is False:
+                applied.append("trading_enabled=false")
+            else:
+                applied.append("trading_enabled=true(noop)")
+        else:
+            ignored.append("INVALID_TYPE:trading_enabled")
+
+    # 2) rebalance_mode_override: HOLD_ONLY | RISK_ONLY | FULL（后续在模式判定中严格只紧不松）
+    if "rebalance_mode_override" in parsed:
+        val = parsed["rebalance_mode_override"]
+        if isinstance(val, str) and val.upper() in REBALANCE_MODE_PRIORITY:
+            mode_val = val.upper()
+            result["rebalance_mode_override"] = mode_val
+            applied.append(f"rebalance_mode_override={mode_val}")
+        else:
+            ignored.append("INVALID_VALUE:rebalance_mode_override")
+
+    # 3) max_budget: [0.0, 1.0]，仅收紧总仓位上限
+    if "max_budget" in parsed:
+        f = _as_finite_float(parsed["max_budget"])
+        if f is not None and 0.0 <= f <= 1.0:
+            result["max_budget"] = f
+            applied.append(f"max_budget={f:.4f}")
+        else:
+            ignored.append("INVALID_VALUE:max_budget")
+
+    # 4) budget_scale: [0.0, 1.0]，仅按比例下调总预算（禁止 > 1.0 加杠杆/放宽）
+    if "budget_scale" in parsed:
+        f = _as_finite_float(parsed["budget_scale"])
+        if f is not None and 0.0 <= f <= 1.0:
+            result["budget_scale"] = f
+            applied.append(f"budget_scale={f:.4f}")
+        else:
+            ignored.append("INVALID_VALUE:budget_scale")
+
+    # 5) blocked_symbols: 临时禁买/禁加列表
+    if "blocked_symbols" in parsed:
+        raw_list = parsed["blocked_symbols"]
+        if isinstance(raw_list, list):
+            valid_syms: list[str] = []
+            for item in raw_list:
+                if _is_canonical_symbol(item):
+                    valid_syms.append(item)
+                else:
+                    ignored.append(f"INVALID_SYMBOL:blocked_symbols:{str(item)[:20]}")
+            valid_syms = sorted(set(valid_syms))
+            result["blocked_symbols"] = valid_syms
+            if valid_syms:
+                applied.append(f"blocked_symbols={len(valid_syms)}")
+        else:
+            ignored.append("INVALID_TYPE:blocked_symbols")
+
+    # 6) exit_symbols: 临时强制清仓列表（受 T+1 约束）
+    if "exit_symbols" in parsed:
+        raw_list = parsed["exit_symbols"]
+        if isinstance(raw_list, list):
+            valid_syms = []
+            for item in raw_list:
+                if _is_canonical_symbol(item):
+                    valid_syms.append(item)
+                else:
+                    ignored.append(f"INVALID_SYMBOL:exit_symbols:{str(item)[:20]}")
+            valid_syms = sorted(set(valid_syms))
+            result["exit_symbols"] = valid_syms
+            if valid_syms:
+                applied.append(f"exit_symbols={len(valid_syms)}")
+        else:
+            ignored.append("INVALID_TYPE:exit_symbols")
+
+    # 7) symbol_caps: 临时单股上限（取 min，只紧不松）
+    if "symbol_caps" in parsed:
+        raw_map = parsed["symbol_caps"]
+        if isinstance(raw_map, dict):
+            valid_caps: dict[str, float] = {}
+            for sym, cap_val in sorted(raw_map.items()):
+                f = _as_finite_float(cap_val)
+                if _is_canonical_symbol(sym) and f is not None and 0.0 <= f <= 1.0:
+                    valid_caps[sym] = f
+                else:
+                    ignored.append(f"INVALID_ENTRY:symbol_caps:{str(sym)[:20]}")
+            result["symbol_caps"] = valid_caps
+            if valid_caps:
+                applied.append(f"symbol_caps={len(valid_caps)}")
+        else:
+            ignored.append("INVALID_TYPE:symbol_caps")
+
+    # 8) turn_fraction: (0.0, 1.0]，渐进换仓比例（不延迟强制风控减仓/退出）
+    if "turn_fraction" in parsed:
+        f = _as_finite_float(parsed["turn_fraction"])
+        if f is not None and 0.0 < f <= 1.0:
+            result["turn_fraction"] = f
+            applied.append(f"turn_fraction={f:.4f}")
+        else:
+            ignored.append("INVALID_VALUE:turn_fraction")
+
+    # 9) nav_history: 近期净值序列（正有限浮点，保留最近 DD_PEAK_WINDOW 期）
+    if "nav_history" in parsed:
+        raw_navs = parsed["nav_history"]
+        if isinstance(raw_navs, list):
+            valid_navs: list[float] = []
+            bad_count = 0
+            for item in raw_navs:
+                f = _as_finite_float(item)
+                if f is not None and f > 0.0:
+                    valid_navs.append(f)
+                else:
+                    bad_count += 1
+            if bad_count:
+                ignored.append(f"INVALID_ENTRIES:nav_history:{bad_count}")
+            if valid_navs:
+                result["nav_history"] = valid_navs[-DD_PEAK_WINDOW:]
+                applied.append(f"nav_history={len(result['nav_history'])}")
+        else:
+            ignored.append("INVALID_TYPE:nav_history")
+
+    result["applied_overrides"] = applied[:100]
+    result["ignored_overrides"] = ignored[:100]
+    return result
+
+
+def inspect_opening_account(
+    account,
+    eligible: set[str] | list[str] | tuple[str, ...],
+    styles: dict[str, str | None],
+    risk_caps: dict[str, float],
+    exit_symbols: set[str] | list[str] | tuple[str, ...],
+    *,
+    stock_cap: float = STOCK_CAP,
+) -> dict[str, object]:
+    """盘点开盘前真实账户：计算持仓权重、T+1 锁仓底仓及老仓风控/资格诊断。"""
+    eligible_set = set(eligible)
+    exit_set = set(exit_symbols)
+
+    equity = _as_finite_float(getattr(account, "equity", None))
+    nav = _as_finite_float(getattr(account, "nav", None))
+    cash = _as_finite_float(getattr(account, "cash", None))
+
+    equity_val = equity if (equity is not None and equity > 0.0) else 0.0
+    nav_val = nav if (nav is not None and nav > 0.0) else 0.0
+    cash_val = cash if (cash is not None and cash >= 0.0) else 0.0
+    equity_ok = equity is not None and equity > 0.0
+    cash_weight = max(0.0, min(1.0, cash_val / equity_val)) if equity_ok else 1.0
+
+    current_weights: dict[str, float] = {}
+    locked_weights: dict[str, float] = {}
+    stale_symbols: list[str] = []
+    out_of_universe: list[str] = []
+    missing_style_positions: list[str] = []
+    pending_exit_symbols: list[str] = []
+    risk_breach_positions: list[str] = []
+    account_issues: list[str] = []
+
+    if not equity_ok:
+        account_issues.append("INVALID_OPENING_EQUITY")
+
+    positions = getattr(account, "positions", None) or {}
+    for sym in sorted(positions):
+        pos = positions[sym]
+        qty = _as_finite_float(getattr(pos, "quantity", 0.0)) or 0.0
+        weight = _as_finite_float(getattr(pos, "weight", 0.0)) or 0.0
+        if qty <= 0.0 and weight <= 0.0:
+            continue
+        w = max(0.0, weight)
+        current_weights[sym] = w
+
+        # 按 SDK 契约：sellable_quantity is None 时不能假设全量可卖，保守全部锁定
+        sellable_raw = getattr(pos, "sellable_quantity", None)
+        if sellable_raw is None:
+            locked_w = w
+            account_issues.append(f"SELLABLE_QTY_UNKNOWN:{sym}")
+        else:
+            sellable_val = _as_finite_float(sellable_raw)
+            if sellable_val is None:
+                locked_w = w
+                account_issues.append(f"SELLABLE_QTY_INVALID:{sym}")
+            elif qty > 0.0:
+                sellable_clamped = max(0.0, min(qty, sellable_val))
+                locked_w = w * (qty - sellable_clamped) / qty
+            else:
+                locked_w = w
+        if locked_w > 1e-9:
+            locked_weights[sym] = locked_w
+
+        if getattr(pos, "mark_is_stale", None) is True:
+            stale_symbols.append(sym)
+            account_issues.append(f"STALE_MARK:{sym}")
+
+        if sym not in eligible_set:
+            out_of_universe.append(sym)
+        if not styles.get(sym):
+            missing_style_positions.append(sym)
+
+        cap_for_sym = risk_caps.get(sym, stock_cap)
+        if sym in exit_set or cap_for_sym <= 1e-6 or sym not in eligible_set:
+            pending_exit_symbols.append(sym)
+        elif w > min(stock_cap, cap_for_sym) + 1e-6:
+            risk_breach_positions.append(sym)
+
+    return {
+        "equity_ok": equity_ok,
+        "opening_equity": equity_val,
+        "opening_nav": nav_val,
+        "opening_cash": cash_val,
+        "opening_cash_weight": cash_weight,
+        "current_weights": current_weights,
+        "locked_weights": locked_weights,
+        "stale_symbols": sorted(set(stale_symbols)),
+        "out_of_universe": sorted(set(out_of_universe)),
+        "missing_style_positions": sorted(set(missing_style_positions)),
+        "pending_exit_symbols": sorted(set(pending_exit_symbols)),
+        "risk_breach_positions": sorted(set(risk_breach_positions)),
+        "account_issues": account_issues,
+    }
+
+
+def determine_rebalance_mode(
+    *,
+    portfolio_ready: bool,
+    equity_ok: bool,
+    remaining_rebalances: int,
+    stale_symbols: list[str] | tuple[str, ...],
+    is_weekly_rebalance_day: bool,
+    market_regime: str | None,
+    regime_tightened: bool,
+    current_total_weight: float,
+    effective_budget: float,
+    pending_exit_symbols: list[str] | tuple[str, ...],
+    risk_breach_positions: list[str] | tuple[str, ...],
+    manual_trading_enabled: bool | None = None,
+    mode_override: str | None = None,
+) -> tuple[str, list[str], list[str]]:
+    """按方案 1 判定当日调仓模式（FULL / RISK_ONLY / HOLD_ONLY）。
+
+    规则：
+    - 任何硬门禁不满足（人工暂停、权益异常、无剩余额度、估价过时、研究未就绪）→ HOLD_ONLY；
+    - 周更调仓日或空仓/严重欠配（current_total < effective_budget - 5%）→ FULL；
+    - 周中静默日：默认 HOLD_ONLY；若遇 CRASH、预算显著收紧、存在待退出/超限老仓、或总仓位超出有效预算 3% 以上 → RISK_ONLY；
+    - 人工 mode_override 严格遵守“只紧不松”原则。
+    """
+    reasons: list[str] = []
+    ignored: list[str] = []
+
+    if manual_trading_enabled is False:
+        reasons.append("MANUAL_PAUSE_TRADING")
+    if not equity_ok:
+        reasons.append("INVALID_OPENING_EQUITY")
+    if remaining_rebalances <= 0:
+        reasons.append("NO_REMAINING_REBALANCES")
+    if stale_symbols:
+        reasons.append("STALE_OPENING_MARKS")
+    if not portfolio_ready:
+        reasons.append("PLAN_NOT_PORTFOLIO_READY")
+
+    if reasons:
+        mode = "HOLD_ONLY"
+    elif is_weekly_rebalance_day:
+        mode = "FULL"
+        reasons.append("WEEKLY_REBALANCE_DAY")
+    elif current_total_weight < effective_budget - UNDER_INVESTED_GAP:
+        mode = "FULL"
+        reasons.append("INITIAL_OR_UNDERINVESTED_BUILD")
+    else:
+        risk_triggers: list[str] = []
+        if market_regime == "CRASH":
+            risk_triggers.append("MIDWEEK_CRASH_BUDGET_REDUCTION")
+        if regime_tightened:
+            risk_triggers.append("MIDWEEK_BUDGET_TIGHTENED")
+        if pending_exit_symbols:
+            risk_triggers.append("MIDWEEK_PENDING_EXITS")
+        if risk_breach_positions:
+            risk_triggers.append("MIDWEEK_RISK_CAP_BREACH")
+        if current_total_weight > effective_budget + MIDWEEK_OVEREXPOSURE_GAP:
+            risk_triggers.append("MIDWEEK_EXPOSURE_ABOVE_BUDGET")
+        if risk_triggers:
+            mode = "RISK_ONLY"
+            reasons.extend(risk_triggers)
+        else:
+            mode = "HOLD_ONLY"
+            reasons.append("MIDWEEK_SILENT_WATCH")
+
+    if mode_override in REBALANCE_MODE_PRIORITY:
+        if REBALANCE_MODE_PRIORITY[mode_override] < REBALANCE_MODE_PRIORITY[mode]:
+            mode = mode_override
+            reasons.append(f"MANUAL_MODE_TIGHTENED:{mode_override}")
+        elif REBALANCE_MODE_PRIORITY[mode_override] > REBALANCE_MODE_PRIORITY[mode]:
+            ignored.append(f"REBALANCE_MODE_RELAXATION_IGNORED:{mode_override}")
+
+    return mode, reasons, ignored
+
+
+def _build_risk_only_targets(
+    current: dict[str, float],
+    locked: dict[str, float],
+    eligible_set: set[str],
+    exit_set: set[str],
+    risk_caps: dict[str, float],
+    effective_budget: float,
+    stock_cap: float,
+) -> tuple[dict[str, float], dict[str, str]]:
+    """周中 RISK_ONLY 模式：仅执行退出、单股风控减仓与总预算收缩，绝不新买或加仓。"""
+    targets: dict[str, float] = {}
+    reasons: dict[str, str] = {}
+
+    for s in sorted(current):
+        w = current[s]
+        floor_w = min(w, locked.get(s, 0.0))
+        cap_s = min(stock_cap, risk_caps.get(s, stock_cap))
+        if s not in eligible_set or s in exit_set or cap_s <= 1e-6:
+            targets[s] = floor_w
+            reasons[s] = "LOCKED_PENDING_EXIT" if floor_w > 1e-9 else "RISK_OR_UNIVERSE_EXIT"
+        else:
+            t = max(floor_w, min(w, cap_s))
+            targets[s] = t
+            if t < w - 1e-9:
+                reasons[s] = "RISK_CAP_REDUCE"
+            elif floor_w > cap_s + 1e-9:
+                reasons[s] = "LOCKED_ABOVE_RISK_CAP"
+            else:
+                reasons[s] = "MIDWEEK_HOLD"
+
+    total = sum(targets.values())
+    if total > effective_budget + 1e-9:
+        excess = total - effective_budget
+        adjustable = [s for s in sorted(targets) if targets[s] > locked.get(s, 0.0) + 1e-9]
+        adj_sum = sum(targets[s] - locked.get(s, 0.0) for s in adjustable)
+        if adj_sum > 0.0:
+            scale = min(1.0, excess / adj_sum)
+            for s in adjustable:
+                cut = scale * (targets[s] - locked.get(s, 0.0))
+                targets[s] = max(locked.get(s, 0.0), targets[s] - cut)
+                if cut > 1e-6 and reasons.get(s) == "MIDWEEK_HOLD":
+                    reasons[s] = "BUDGET_TIGHTEN_REDUCE"
+
+    return targets, reasons
+
+
+def _apply_turn_fraction(
+    current: dict[str, float],
+    targets: dict[str, float],
+    locked: dict[str, float],
+    risk_caps: dict[str, float],
+    exit_set: set[str],
+    eligible_set: set[str],
+    stock_cap: float,
+    effective_budget: float,
+    turn_fraction: float,
+) -> dict[str, float]:
+    """按 turn_fraction 渐进逼近目标，但绝不延迟强制风控减仓或资格退出。"""
+    blended: dict[str, float] = {}
+    all_syms = sorted(set(current) | set(targets))
+    for s in all_syms:
+        cur = current.get(s, 0.0)
+        tgt = targets.get(s, 0.0)
+        floor_w = min(cur, locked.get(s, 0.0))
+        cap_s = min(stock_cap, risk_caps.get(s, stock_cap))
+        mandatory_reduce = (
+            s not in eligible_set
+            or s in exit_set
+            or cap_s <= 1e-6
+            or (tgt < cur - 1e-9 and cur > cap_s + 1e-6)
+        )
+        if mandatory_reduce:
+            w = max(floor_w, tgt)
+        else:
+            w = cur + turn_fraction * (tgt - cur)
+            w = max(floor_w, min(w, cap_s))
+        if w > 1e-9:
+            blended[s] = w
+
+    total = sum(blended.values())
+    cap_total = min(1.0, effective_budget)
+    if total > cap_total + 1e-9:
+        excess = total - cap_total
+        adjustable = [s for s in sorted(blended) if blended[s] > locked.get(s, 0.0) + 1e-9]
+        adj_sum = sum(blended[s] - locked.get(s, 0.0) for s in adjustable)
+        if adj_sum > 0.0:
+            scale = min(1.0, excess / adj_sum)
+            for s in adjustable:
+                blended[s] = max(locked.get(s, 0.0), blended[s] - scale * (blended[s] - locked.get(s, 0.0)))
+    return blended
+
+
+def build_premarket_plan(
+    *,
+    account,
+    rebalance_policy,
+    plan_portfolio_ready: bool,
+    plan_news_integrated: bool,
+    plan_news_status: str,
+    is_weekly_rebalance_day: bool,
+    market_regime: str | None,
+    plan_effective_budget: float,
+    plan_tightened: bool,
+    eligible: list[str] | tuple[str, ...],
+    research_universe: list[str] | tuple[str, ...],
+    scores: dict[str, float],
+    styles: dict[str, str | None],
+    plan_category_caps: dict[str, float],
+    plan_risk_caps: dict[str, float],
+    plan_no_increase: list[str] | tuple[str, ...] | set[str],
+    plan_news_exits: list[str] | tuple[str, ...] | set[str],
+    max_names: int = MAX_NAMES,
+    keep_rank: int = KEEP_RANK,
+    stock_cap: float = STOCK_CAP,
+    drift_band: float = DRIFT_BAND,
+    raw_parameters_json: str | None = None,
+    require_category: bool = True,
+    adv_20d: dict[str, float] | None = None,
+    enable_liquidity_guard: bool = ENABLE_LIQUIDITY_GUARD,
+    max_adv_participation: float = MAX_ORDER_ADV_PARTICIPATION,
+    min_adv_yuan: float = MIN_ADV_YUAN,
+) -> dict[str, object]:
+    """串联开盘前参数校验、账户盘点、模式判定与目标组合草案生成（无状态纯函数）。"""
+    init_issues: list[str] = []
+    params = parse_initialization_parameters(raw_parameters_json)
+    applied_overrides = list(params["applied_overrides"])
+    ignored_overrides = list(params["ignored_overrides"])
+
+    if params["present"] and not params["valid_json"]:
+        init_issues.append("INIT_PARAMETERS_JSON_INVALID_IGNORED")
+
+    # 1) 合并单股风控约束（Plan ∩ parameters.json，严格只紧不松）
+    merged_risk_caps: dict[str, float] = {str(k): float(v) for k, v in (plan_risk_caps or {}).items()}
+    merged_no_increase: set[str] = set(plan_no_increase or ())
+    merged_exits: set[str] = set(plan_news_exits or ())
+
+    for sym in params["blocked_symbols"]:
+        merged_no_increase.add(sym)
+    for sym in params["exit_symbols"]:
+        merged_risk_caps[sym] = 0.0
+        merged_no_increase.add(sym)
+        merged_exits.add(sym)
+    for sym, cap_val in params["symbol_caps"].items():
+        merged_risk_caps[sym] = min(merged_risk_caps[sym], cap_val) if sym in merged_risk_caps else cap_val
+
+    # 2) 账户盘点（含 T+1 锁仓与老仓诊断）
+    acct = inspect_opening_account(
+        account=account,
+        eligible=eligible,
+        styles=styles,
+        risk_caps=merged_risk_caps,
+        exit_symbols=merged_exits,
+        stock_cap=stock_cap,
+    )
+    init_issues.extend(acct["account_issues"])
+
+    # 3) 有效预算合并（Plan 预算 × 组合回撤保险 × 人工收紧 × 锁仓待退风险折减）
+    base_budget = max(0.0, min(1.0, float(plan_effective_budget)))
+    dd_cap = compute_portfolio_dd_cap(
+        params["nav_history"],
+        current_nav=acct["opening_nav"] if acct["opening_nav"] > 0.0 else None,
+    )
+    eff_budget = min(base_budget, dd_cap)
+    if dd_cap < 1.0 - 1e-9:
+        init_issues.append(f"PORTFOLIO_DD_GUARD_ACTIVE:{dd_cap:.2f}")
+    if params["max_budget"] is not None:
+        eff_budget = min(eff_budget, float(params["max_budget"]))
+    if params["budget_scale"] is not None:
+        eff_budget = eff_budget * float(params["budget_scale"])
+    eff_budget = max(0.0, min(1.0, eff_budget))
+
+    current_weights: dict[str, float] = acct["current_weights"]
+    locked_weights: dict[str, float] = acct["locked_weights"]
+    total_locked_weight = sum(locked_weights.values())
+
+    # 风控改进 #3：存在因 T+1/停牌/跌停锁死而无法卖出的“待退风险仓”时，
+    # 暂停 BUDGET_TOPUP 并按锁仓待退比例扣减可用预算（保留额外现金缓冲，不低于锁仓总底仓）。
+    locked_pending_exit_weight = sum(
+        locked_weights.get(s, 0.0) for s in acct["pending_exit_symbols"]
+    )
+    allow_topup = True
+    if locked_pending_exit_weight > 1e-6:
+        allow_topup = False
+        eff_budget = max(total_locked_weight, eff_budget - locked_pending_exit_weight)
+        eff_budget = max(0.0, min(1.0, eff_budget))
+        init_issues.append(f"LOCKED_PENDING_EXIT_BUDGET_HAIRCUT:{locked_pending_exit_weight:.4f}")
+
+    # 风控改进 #4：个股流动性冲击护栏（20 日日均成交额 ADV，单位：元，已由真实样例核定）。
+    # 仅限制单日新增买入幅度与极度缩量股禁加，绝不触发已有持仓的恐慌强卖。
+    opening_equity = float(acct["opening_equity"])
+    if enable_liquidity_guard and adv_20d and opening_equity > 0.0:
+        for sym in sorted(adv_20d):
+            adv_val = _as_finite_float(adv_20d[sym])
+            if adv_val is None or adv_val <= 0.0:
+                continue
+            if adv_val < min_adv_yuan:
+                merged_no_increase.add(sym)
+                init_issues.append(f"LIQUIDITY_LOW_ADV_NO_INCREASE:{sym}")
+                continue
+            max_delta_w = (adv_val * max_adv_participation) / opening_equity
+            buy_cap = min(stock_cap, current_weights.get(sym, 0.0) + max_delta_w)
+            existing_cap = merged_risk_caps.get(sym, stock_cap)
+            if sym not in merged_exits and existing_cap > 1e-6 and buy_cap < existing_cap - 1e-6:
+                merged_risk_caps[sym] = buy_cap
+                init_issues.append(f"LIQUIDITY_ADV_CAP:{sym}:{buy_cap:.4f}")
+
+    effective_tightened = bool(plan_tightened or (eff_budget < base_budget - BUDGET_TIGHTEN_GAP))
+
+    # 新闻降级但因子/股池/市场就绪：按纯 V11 因子正常交易并留审计记录
+    if plan_portfolio_ready and (not plan_news_integrated or plan_news_status != "NEWS_READY"):
+        init_issues.append(f"NEWS_DEGRADED_TRADING_WITH_FACTORS_ONLY:{plan_news_status}")
+
+    # 4) 判定当日调仓模式
+    remaining_rebalances = int(getattr(rebalance_policy, "remaining_rebalances", 0))
+    max_rebalances_per_day = int(getattr(rebalance_policy, "max_rebalances_per_day", 0))
+    min_interval_minutes = int(getattr(rebalance_policy, "min_interval_minutes", 0))
+    current_total_weight = sum(current_weights.values())
+
+    mode, mode_reasons, mode_ignored = determine_rebalance_mode(
+        portfolio_ready=plan_portfolio_ready,
+        equity_ok=acct["equity_ok"],
+        remaining_rebalances=remaining_rebalances,
+        stale_symbols=acct["stale_symbols"],
+        is_weekly_rebalance_day=is_weekly_rebalance_day,
+        market_regime=market_regime,
+        regime_tightened=effective_tightened,
+        current_total_weight=current_total_weight,
+        effective_budget=eff_budget,
+        pending_exit_symbols=acct["pending_exit_symbols"],
+        risk_breach_positions=acct["risk_breach_positions"],
+        manual_trading_enabled=params["trading_enabled"],
+        mode_override=params["rebalance_mode_override"],
+    )
+    ignored_overrides.extend(mode_ignored)
+
+    # 5) 构造盘前目标组合草案（不含盘中实时停牌/涨跌停/方向许可，由第三部分二次校验）
+    eligible_set = set(eligible)
+    turn_fraction = float(params["turn_fraction"]) if params["turn_fraction"] is not None else 1.0
+    category_caps_eff = dict(plan_category_caps) if plan_category_caps else dict(
+        CATEGORY_CAP.get(market_regime or "FLAT", CATEGORY_CAP["FLAT"])
+    )
+    exec_params = {
+        "max_names": int(max_names),
+        "stock_cap": float(stock_cap),
+        "industry_cap": INDUSTRY_CAP,
+        "category_cap": category_caps_eff,
+        "overheat": STOCK_OVERHEAT_5D,
+        "keep_rank": int(keep_rank),
+        "drift_band": float(drift_band),
+    }
+
+    if mode == "HOLD_ONLY":
+        raw_targets = dict(current_weights)
+        draft_reasons = {s: "HOLD_ONLY_MODE" for s in sorted(current_weights)}
+    elif mode == "RISK_ONLY":
+        raw_targets, draft_reasons = _build_risk_only_targets(
+            current=current_weights,
+            locked=locked_weights,
+            eligible_set=eligible_set,
+            exit_set=merged_exits,
+            risk_caps=merged_risk_caps,
+            effective_budget=eff_budget,
+            stock_cap=stock_cap,
+        )
+    else:  # FULL
+        raw_targets, draft_reasons = build_targets(
+            regime=market_regime,
+            scores=scores,
+            universe=eligible,
+            research=research_universe,
+            styles=styles,
+            industries=None,
+            current=current_weights,
+            locked=locked_weights,
+            can_buy=eligible,
+            risk_caps=merged_risk_caps,
+            no_increase=merged_no_increase,
+            tightened=effective_tightened,
+            budget=eff_budget,
+            params=exec_params,
+            require_category=require_category,
+            require_industry=False,
+            allow_topup=allow_topup,
+        )
+        if turn_fraction < 1.0 - 1e-9:
+            raw_targets = _apply_turn_fraction(
+                current=current_weights,
+                targets=raw_targets,
+                locked=locked_weights,
+                risk_caps=merged_risk_caps,
+                exit_set=merged_exits,
+                eligible_set=eligible_set,
+                stock_cap=stock_cap,
+                effective_budget=eff_budget,
+                turn_fraction=turn_fraction,
+            )
+
+    # 清洗零权尘埃并做最终权重和 <= 1.0 保护
+    draft_target_weights = {
+        s: round(float(w), 6)
+        for s, w in sorted(raw_targets.items())
+        if math.isfinite(w) and w > 1e-6
+    }
+    total_w = sum(draft_target_weights.values())
+    if total_w > 1.0:
+        scale_down = 1.0 / total_w
+        draft_target_weights = {
+            s: math.floor(w * scale_down * 1_000_000) / 1_000_000
+            for s, w in draft_target_weights.items()
+        }
+        draft_target_weights = {s: w for s, w in draft_target_weights.items() if w > 1e-6}
+        init_issues.append("DRAFT_WEIGHTS_NORMALIZED_TO_ONE")
+
+    # 仅保留持仓 + 目标 + 部分前排解释，避免 State 映射突破 256 项上限
+    relevant_syms = list(dict.fromkeys(
+        sorted(current_weights) + sorted(draft_target_weights) + sorted(draft_reasons)
+    ))[:200]
+    draft_reasons_trimmed = {s: draft_reasons[s] for s in relevant_syms if s in draft_reasons}
+
+    all_delta_syms = set(current_weights) | set(draft_target_weights)
+    has_actionable_delta = mode != "HOLD_ONLY" and any(
+        abs(draft_target_weights.get(s, 0.0) - current_weights.get(s, 0.0)) > 1e-4
+        for s in all_delta_syms
+    )
+    trading_enabled = mode != "HOLD_ONLY"
+
+    return {
+        "trading_enabled": trading_enabled,
+        "rebalance_mode": mode,
+        "mode_reasons": mode_reasons,
+        "has_actionable_delta": has_actionable_delta,
+        "effective_budget": round(eff_budget, 6),
+        "dd_cap": round(dd_cap, 6),
+        "effective_tightened": effective_tightened,
+        "turn_fraction": round(turn_fraction, 6),
+        "category_caps": {str(k): round(float(v), 6) for k, v in sorted(category_caps_eff.items())},
+        "require_category": bool(require_category),
+        "max_names": int(max_names),
+        "keep_rank": int(keep_rank),
+        "stock_cap": round(float(stock_cap), 6),
+        "drift_band": round(float(drift_band), 6),
+        "max_rebalances_today": max_rebalances_per_day,
+        "remaining_rebalances_at_init": remaining_rebalances,
+        "min_interval_minutes": min_interval_minutes,
+        "opening_equity": round(acct["opening_equity"], 4),
+        "opening_nav": round(acct["opening_nav"], 6),
+        "opening_cash": round(acct["opening_cash"], 4),
+        "opening_cash_weight": round(acct["opening_cash_weight"], 6),
+        "opening_positions": {s: round(w, 6) for s, w in sorted(current_weights.items())[:250]},
+        "locked_weights": {s: round(w, 6) for s, w in sorted(locked_weights.items())[:250]},
+        "out_of_universe_positions": acct["out_of_universe"][:250],
+        "missing_style_positions": acct["missing_style_positions"][:250],
+        "pending_exit_symbols": acct["pending_exit_symbols"][:250],
+        "draft_target_weights": draft_target_weights,
+        "draft_reasons": draft_reasons_trimmed,
+        "effective_risk_caps": {s: round(float(v), 6) for s, v in sorted(merged_risk_caps.items())},
+        "effective_no_increase": sorted(merged_no_increase),
+        "effective_exits": sorted(merged_exits),
+        "applied_overrides": applied_overrides[:100],
+        "ignored_overrides": list(dict.fromkeys(ignored_overrides))[:100],
+        "init_issues": list(dict.fromkeys(init_issues))[:200],
+    }

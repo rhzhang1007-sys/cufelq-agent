@@ -232,10 +232,10 @@ class IntegrationAndFeedbackTest(unittest.TestCase):
             weighted_factor_score({'IND_momentum': 1.0})
 
     def test_news_scale_is_bounded_in_factor_zscore_units(self):
-        result = rank_with_news({'600001': .5, '600002': .7}, [{'symbol':'600001','news_score':1}],
+        result = rank_with_news({'600001': .5, '600002': .6}, [{'symbol':'600001','news_score':1}],
                                 ['600001','600002'], [])
-        self.assertAlmostEqual(result['ranked_all'][0]['combined_score'], .8)
-        self.assertAlmostEqual(result['ranked_all'][0]['news_adjustment_z'], .3)
+        self.assertAlmostEqual(result['ranked_all'][0]['combined_score'], .65)
+        self.assertAlmostEqual(result['ranked_all'][0]['news_adjustment_z'], .15)
 
     def test_legacy_percent_news_score_is_rejected_instead_of_silently_mixed(self):
         with self.assertRaisesRegex(ValueError,'EXPECT_MINUS1_TO_PLUS1'):
@@ -245,7 +245,7 @@ class IntegrationAndFeedbackTest(unittest.TestCase):
         for prior_score in [-100,-33.3333333333,0,4.1247895569,100]:
             normalized=prior_score/100
             result=rank_with_news({'600001':.5},[{'symbol':'600001','news_score':normalized}],['600001'],[])
-            self.assertAlmostEqual(result['ranked_all'][0]['combined_score'],.5+.3*prior_score/100)
+            self.assertAlmostEqual(result['ranked_all'][0]['combined_score'],.5+.15*prior_score/100)
 
     def test_candidate_is_scored_before_final_top_k(self):
         extraction = {'events': [sudden_event()], 'method': 'fixture'}
@@ -277,7 +277,7 @@ class IntegrationAndFeedbackTest(unittest.TestCase):
         self.assertIn('一般金融知识', prompt)
         self.assertIn('未来价格', prompt)
         manifest = parameter_manifest()
-        self.assertEqual(manifest['integration']['news_adjustment_cap_z'], .3)
+        self.assertEqual(manifest['integration']['news_adjustment_cap_z'], .15)
         self.assertEqual(manifest['candidates']['max_additions'], 5)
 
 

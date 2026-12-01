@@ -33,8 +33,8 @@ class PoolConfig:
     # A12 口径：75个交易日覆盖60日均线及其5日前比较(65日)、60日动量与60日风险分类窗口。
     history_days: int = 75
     flow_days: int = 20
-    # 不核定单位就不把比值展示为百分数；统一正比例缩放不影响横截面排名。
-    flow_unit_scale: float = 1.0
+    # 实测核定（data/all-resource-samples）：moneyflow_daily 金额单位为万元，daily_bars.amount 为元。
+    flow_unit_scale: float = 10000.0
     # A12 筛选开关与趋势门槛参数（均为研究试验值）
     mainboard_only: bool = True
     exclude_st: bool = True
