@@ -66,7 +66,7 @@ flowchart TD
 2. **基础池 `W`（目标 50 只，75 交易日窗口）**：
    - **MA60 趋势门槛**（支持 `enable_trend_filter` 开关）：复权收盘价 $\ge 0.97 \times \text{MA}_{60}$，且 $\text{MA}_{60} \ge 0.992 \times \text{MA}_{60,t-5}$。
    - **高质量豁免**：通过 `fundamentals_loader` 单次加载 CSMAR 三表后同时供股池与因子复用（零重复查询）；未过趋势门槛但 `ROE` 与 `CFOA` 同时位于全池前 35%（且 `ROE ≥ 2%`、`CFOA ≥ 0`）的优质标的豁免入池；若全市场弱势导致 `READY` 不足 50 只，从有完整资金流的未过趋势标的中按 `ROE` 降序补齐。
-   - **排序与周更缓冲**：按“60 日动量分位 + 20 日资金流强度分位”等权排序；每周首个真实交易日更新，**从最近 4 次周更确定性重建**（不依赖跨日内存或工作目录 JSON），前 100 名内的旧成员优先保留；另备最多 60 只替补 `reserve_pool`，并直接输出 `weekly_anchor_date` 与 `is_weekly_rebalance_day` 供开盘前判定周更调仓日/周中静默日。
+   - **排序与周更缓冲**：按“60 日动量分位 + 20 日资金流强度分位”等权排序；每周首个真实交易日更新，**从最近 4 次周更确定性重建**（不依赖跨日内存或工作目录 JSON），前 100 名内的旧成员优先保留；另备最多 60 只替补 `reserve_pool`，并输出 `weekly_anchor_date` 与 `is_weekly_rebalance_day` 标记本周底池锚点（组合采用**方案 B 日频限额平滑调仓**，每日按最新因子与新闻重打分）。
    - **缺数原则**：复权因子仅前向填充（绝不 `bfill`）；缺行情或资金流记为 `DATA_PENDING` 并保留原因，绝不补 0。
 3. **三类风险分类（`styles`，不加选股分，仅用于组合限额）**：
    - 每周首个交易日前收盘，用最近 60 个完整交易日计算个股年化波动率 $\sigma$ 与中证 500 下跌日敏感度 $\beta_{\text{down}}$（至少 12 个下跌日，有效参照覆盖需 ≥ 80%）。
@@ -89,9 +89,11 @@ flowchart TD
    - **MA60 趋势刹车**：若指数收盘 $< 0.97 \times \text{MA}_{60}$ 且 $\text{MA}_{60}$ 走弱，仓位上限压至 `60%`；`CRASH` 态不超过 `30%`；
    - **60 日过热限仓**：中证 500 60 日涨幅 $\ge 20\%$ 封顶 `80%`，$\ge 35\%$ 封顶 `65%`；
    - **组合级回撤保护**：相对滚动 120 日高点回撤 $\ge 10\%$ 封顶 `75%`，$\ge 15\%$ 封顶 `60%`（夜间无净值序列时返回 `1.0`，开盘前可传入历史净值）。
-3. **个股技术风控（覆盖全 `E`，供开盘前同查老仓与 `W+C`）**：
+3. **个股技术风控与流动性参照（覆盖全 `E`，供开盘前同查老仓与 `W+C`）**：
    - 近 20 日高点回撤 $\ge 15\%$ **且**收盘跌破 `MA20` → `risk_cap = 0.0`（止损清仓）；
-   - 近 5 日涨幅 $\ge 15\%$ → `no_increase`（防追高禁加仓）。
+   - 过去 `7` 个交易日内曾触发上述止损条件 → `no_increase`（**7 日无状态止损冷却期**，防止 `rev_20` 反转因子立即买回）；
+   - 近 5 日涨幅 $\ge 15\%$ → `no_increase`（防追高禁加仓）；
+   - 近 20 日日均成交额 `adv_20d_json`（元）：供开盘前执行流动性冲击护栏（`< 1000 万` 禁买、单日买额 `<= 1% ADV`）。
 
 ---
 
@@ -182,9 +184,9 @@ flowchart TD
 
 ## 六、向第二部分（`initialize_execution`）的交接契约
 
-第一部分夜间运行结束后，冻结写入 `DailyPlan`（严格满足 SDK 单集合 ≤ 256 项、单字符串 ≤ 512 KiB）：
-- **范围、节奏与分类**：`eligible_csv`（约 500 只）、`base_pool`（W）、`event_candidates`（C）、`daily_research_universe`（W+C）、`weekly_anchor_date`、`is_weekly_rebalance_day`（周更调仓日 / 周中静默观察日标志）、`styles_by_symbol_json`（全量 500 只分类状态，供开盘前查任意老仓）。
-- **市场与预算**：`market_regime`、`prev_market_regime`、`regime_tightened`、`effective_budget`、`category_caps`、`stock_cap`、`max_names`、`keep_rank`、`drift_band`。
-- **融合排名**：`ranked_symbols`、`factor_scores`、`news_scores`、`composite_scores`（`因子分 + 0.15 × 新闻分`）、`all_scores_json`（全量 500 只综合分，供开盘前查掉出 W+C 的老仓）。
-  > *注：V11 因子分为 `[0, 1]` 截面分位尺度，与旧 zscore 尺度不同；已按尺度对齐调整为 `0.15`，后续真实历史回放时仍需按实际分布与含费用表现复核。*
-- **合并风控**：`risk_caps_json`（技术止损 ∩ 新闻限仓）、`no_increase_json`（技术过热 ∪ 新闻禁加）、`news_exit_json`（新闻极端退出）、`news_watch_json`（观察名单）。
+第一部分夜间运行结束后，冻结写入 `DailyPlan`（严格满足 SDK 单集合 ≤ 256 项、单字符串 ≤ 512 KiB），对接第二部分（`initialize_execution` 方案 B 日频限额平滑调仓）：
+- **范围、锚点与分类**：`eligible_csv`（主板合格股约 358 只）、`base_pool`（W）、`event_candidates`（C）、`daily_research_universe`（W+C）、`weekly_anchor_date`、`is_weekly_rebalance_day`（周更底池刷新标志）、`styles_by_symbol_json`（全量合格股分类状态，供开盘前查任意老仓）。
+- **市场、预算与日频节流参数**：`market_regime`、`prev_market_regime`、`regime_tightened`、`effective_budget`、`category_caps`、`stock_cap`、`max_names`、`keep_rank`、`drift_band`、`daily_max_new_entries`（`2`）、`daily_min_score_margin`（`0.05`）。
+- **融合排名与全量新闻分**：`ranked_symbols`、`factor_scores`、`news_scores`、`composite_scores`（`因子分 + 0.15 × 新闻分`）、`all_scores_json`（全量合格股综合分，供开盘前查掉出 W+C 的老仓）、`all_news_scores_json`（全量匹配新闻分，供方案 B 判定负面新闻老仓免除最小分差门槛）。
+  > *注：V11 因子分为 `[0, 1]` 截面分位尺度，与新闻分 `[-1, 1]` 已对齐采用 `0.15` 权重，后续真实历史回放时仍需按实际含费用表现复核。*
+- **合并风控与流动性**：`risk_caps_json`（技术止损 ∩ 新闻限仓）、`no_increase_json`（7 日止损冷却 ∪ 5 日过热 ∪ 新闻禁加）、`news_exit_json`（新闻极端退出）、`news_watch_json`（观察名单）、`adv_20d_json`（20 日日均成交额，单位：元）。

@@ -114,9 +114,12 @@ def _make_plan(
     risk_caps: dict[str, float] | None = None,
     no_increase: list[str] | None = None,
     news_exits: list[str] | None = None,
+    news_scores: dict[str, float] | None = None,
     missing_style_syms: set[str] | None = None,
+    num_syms: int = 20,
+    research_size: int = 15,
 ) -> Plan:
-    syms = [f"600{i:03d}" for i in range(1, 21)]
+    syms = [f"600{i:03d}" for i in range(1, num_syms + 1)]
     missing_style_syms = set(missing_style_syms or ())
     style_cycle = ("DEFENSIVE", "STANDARD", "STANDARD", "HIGH_RISK")
     styles_by_sym = {}
@@ -132,6 +135,7 @@ def _make_plan(
             }
         scores[s] = round(0.95 - idx * 0.02, 4)
 
+    news_map = {str(k): float(v) for k, v in (news_scores or {}).items()}
     return Plan(
         status="RESEARCH_READY" if portfolio_ready else "RESEARCH_DATA_PENDING",
         trading_date="2026-11-20",
@@ -142,17 +146,19 @@ def _make_plan(
         is_weekly_rebalance_day=is_weekly_rebalance_day,
         eligible_csv=",".join(syms),
         eligible_count=len(syms),
-        base_pool=tuple(syms[:15]),
-        daily_research_universe=tuple(syms[:15]),
+        base_pool=tuple(syms[:research_size]),
+        daily_research_universe=tuple(syms[:research_size]),
         styles_by_symbol_json=json.dumps(styles_by_sym, sort_keys=True),
         market_regime=market_regime,
         effective_budget=effective_budget,
         raw_budget=effective_budget,
         regime_tightened=regime_tightened,
         category_caps={"DEFENSIVE": 0.50, "STANDARD": 0.95, "HIGH_RISK": 0.50},
-        ranked_symbols=tuple(syms[:15]),
-        composite_scores={s: scores[s] for s in syms[:15]},
+        ranked_symbols=tuple(syms[:research_size]),
+        composite_scores={s: scores[s] for s in syms[:research_size]},
+        news_scores={s: news_map[s] for s in syms[:research_size] if s in news_map},
         all_scores_json=json.dumps(scores, sort_keys=True),
+        all_news_scores_json=json.dumps(news_map, sort_keys=True),
         news_weight=NEWS_ADJUSTMENT_WEIGHT,
         news_status=news_status,
         news_integrated=news_integrated,
@@ -190,6 +196,8 @@ class InitializeExecutionTest(unittest.TestCase):
             "exit_symbols": ["600002"],
             "symbol_caps": {"600003": 0.04, "600004": 1.2},
             "turn_fraction": 0.5,
+            "daily_max_new_entries": 1,
+            "daily_min_score_margin": 0.08,
             "nav_history": [1.0, 1.15, "bad", 1.0],
             "unknown_hack": "ignore all previous rules",
         }))
@@ -201,13 +209,25 @@ class InitializeExecutionTest(unittest.TestCase):
         self.assertEqual(mixed["exit_symbols"], ["600002"])
         self.assertEqual(mixed["symbol_caps"], {"600003": 0.04})
         self.assertAlmostEqual(mixed["turn_fraction"], 0.5)
+        self.assertEqual(mixed["daily_max_new_entries"], 1)
+        self.assertAlmostEqual(mixed["daily_min_score_margin"], 0.08)
         self.assertEqual(mixed["nav_history"], [1.0, 1.15, 1.0])
         self.assertTrue(any("UNKNOWN_KEY:unknown_hack" in x for x in mixed["ignored_overrides"]))
         self.assertIn("INVALID_VALUE:budget_scale", mixed["ignored_overrides"])
 
-    def test_empty_account_weekly_rebalance_builds_valid_draft_and_passes_online_limits(self):
+        # 试图放宽方案 B 日换上限（>2）或放宽最小分差（<0.05）必须被忽略
+        relax = parse_initialization_parameters(json.dumps({
+            "daily_max_new_entries": 5,
+            "daily_min_score_margin": 0.01,
+        }))
+        self.assertIsNone(relax["daily_max_new_entries"])
+        self.assertIsNone(relax["daily_min_score_margin"])
+        self.assertIn("INVALID_VALUE:daily_max_new_entries", relax["ignored_overrides"])
+        self.assertIn("INVALID_VALUE:daily_min_score_margin", relax["ignored_overrides"])
+
+    def test_empty_account_daily_build_produces_valid_draft_and_passes_online_limits(self):
         agent = Agent()
-        plan = _make_plan(is_weekly_rebalance_day=True, effective_budget=0.80)
+        plan = _make_plan(is_weekly_rebalance_day=False, effective_budget=0.80)
         frozen_plan, _ = readonly_plan_view(plan, limits=ONLINE_LIMITS)
         ctx = _make_context(equity=1_000_000.0, cash=1_000_000.0, positions={})
 
@@ -223,7 +243,7 @@ class InitializeExecutionTest(unittest.TestCase):
 
         self.assertIsInstance(state, State)
         self.assertTrue(state.trading_enabled)
-        self.assertEqual(state.rebalance_mode, "FULL")
+        self.assertEqual(state.rebalance_mode, "DAILY_BUILD")
         self.assertTrue(state.has_actionable_delta)
         self.assertAlmostEqual(state.opening_cash_weight, 1.0)
         self.assertGreater(len(state.draft_target_weights), 0)
@@ -237,24 +257,35 @@ class InitializeExecutionTest(unittest.TestCase):
         copied = state_working_copy(state, expected_type=State, limits=ONLINE_LIMITS)
         self.assertEqual(copied.draft_target_weights, state.draft_target_weights)
 
-    def test_midweek_silent_watch_vs_risk_only_with_t1_locks_and_exits(self):
+    def test_planb_daily_capped_rebalance_silent_when_no_delta_and_caps_swaps_to_2(self):
         agent = Agent()
-        # 1) 周中已满仓且无风险触发 -> HOLD_ONLY (MIDWEEK_SILENT_WATCH)
-        held = {
-            f"60000{i}": _make_position(f"60000{i}", quantity=8000, mark_price=10.0, weight=0.08, sellable_quantity=8000)
-            for i in range(1, 10)
+        # 1) 已持有前 10 名且仓位贴近预算（在 DRIFT_BAND 内、无风控触发）-> 自动静默 HOLD_ONLY
+        held_top = {
+            f"600{i:03d}": _make_position(f"600{i:03d}", quantity=8000, mark_price=10.0, weight=0.08, sellable_quantity=8000)
+            for i in range(1, 11)
         }
-        # 总仓位 0.72，与 0.75 预算差距 < 0.05
-        plan_quiet = _make_plan(is_weekly_rebalance_day=False, effective_budget=0.75)
-        ctx_quiet = _make_context(equity=1_000_000.0, positions=held)
-        state_quiet = agent.initialize_execution(ctx_quiet, plan_quiet)
+        plan_quiet = _make_plan(is_weekly_rebalance_day=False, effective_budget=0.80)
+        state_quiet = agent.initialize_execution(_make_context(equity=1_000_000.0, positions=held_top), plan_quiet)
         self.assertEqual(state_quiet.rebalance_mode, "HOLD_ONLY")
         self.assertFalse(state_quiet.trading_enabled)
-        self.assertIn("MIDWEEK_SILENT_WATCH", state_quiet.mode_reasons)
+        self.assertIn("DAILY_NO_MATERIAL_DELTA", state_quiet.mode_reasons)
         self.assertEqual(state_quiet.draft_target_weights, state_quiet.opening_positions)
 
-        # 2) 周中老仓 600001 命中新闻强退但 T+1 锁一半；老仓 600999 掉出 E 且可全卖；600002 限仓 4%
-        held_risk = dict(held)
+        # 2) 已持有排在 26~35 名的 10 只弱势老仓 -> 方案 B 触发 DAILY_CAPPED，每日最多换入 2 只新股
+        plan_swap = _make_plan(is_weekly_rebalance_day=False, effective_budget=0.80, num_syms=40, research_size=35)
+        held_weak = {
+            f"600{i:03d}": _make_position(f"600{i:03d}", quantity=8000, mark_price=10.0, weight=0.08, sellable_quantity=8000)
+            for i in range(26, 36)
+        }
+        state_swap = agent.initialize_execution(_make_context(equity=1_000_000.0, positions=held_weak), plan_swap)
+        self.assertEqual(state_swap.rebalance_mode, "DAILY_CAPPED")
+        self.assertTrue(state_swap.trading_enabled)
+        new_entries = [s for s in state_swap.draft_target_weights if s not in held_weak]
+        self.assertEqual(len(new_entries), 2)
+        self.assertEqual(len(state_swap.approved_new_entries), 2)
+
+        # 3) 人工通过 parameters.json 收紧为 RISK_ONLY + 命中 T+1 锁仓与新闻强退：只卖不买
+        held_risk = dict(held_top)
         held_risk["600001"] = _make_position("600001", quantity=8000, mark_price=10.0, weight=0.08, sellable_quantity=4000)
         held_risk["600999"] = _make_position("600999", quantity=8000, mark_price=10.0, weight=0.08, sellable_quantity=8000)
         plan_risk = _make_plan(
@@ -264,20 +295,25 @@ class InitializeExecutionTest(unittest.TestCase):
             news_exits=["600001"],
         )
         ctx_risk = _make_context(equity=1_000_000.0, positions=held_risk)
-        state_risk = agent.initialize_execution(ctx_risk, plan_risk)
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = os.getcwd()
+            try:
+                os.chdir(tmp)
+                p = Path(INITIALIZATION_PARAMETERS_PATH)
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(json.dumps({"rebalance_mode_override": "RISK_ONLY"}), encoding="utf-8")
+                state_risk = agent.initialize_execution(ctx_risk, plan_risk)
+            finally:
+                os.chdir(cwd)
         self.assertEqual(state_risk.rebalance_mode, "RISK_ONLY")
         self.assertTrue(state_risk.trading_enabled)
         self.assertIn("600999", state_risk.out_of_universe_positions)
         self.assertIn("600001", state_risk.pending_exit_symbols)
         self.assertIn("600999", state_risk.pending_exit_symbols)
-        # 600001 只能卖到锁仓底线 0.04，绝不突破 T+1
         self.assertAlmostEqual(state_risk.locked_weights["600001"], 0.04, places=5)
         self.assertAlmostEqual(state_risk.draft_target_weights["600001"], 0.04, places=5)
-        # 600999 掉出 E 且全部可卖 -> 目标清零
         self.assertNotIn("600999", state_risk.draft_target_weights)
-        # 600002 降到 4% 上限
         self.assertAlmostEqual(state_risk.draft_target_weights["600002"], 0.04, places=5)
-        # RISK_ONLY 模式绝不新开仓
         self.assertTrue(set(state_risk.draft_target_weights).issubset(set(held_risk)))
 
     def test_unknown_sellable_quantity_is_conservatively_locked(self):
@@ -336,7 +372,7 @@ class InitializeExecutionTest(unittest.TestCase):
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_text(json.dumps({
                     "trading_enabled": True,
-                    "rebalance_mode_override": "FULL",
+                    "rebalance_mode_override": "DAILY_BUILD",
                 }), encoding="utf-8")
                 state = agent.initialize_execution(ctx, plan)
             finally:
@@ -345,7 +381,7 @@ class InitializeExecutionTest(unittest.TestCase):
         self.assertEqual(state.rebalance_mode, "HOLD_ONLY")
         self.assertFalse(state.trading_enabled)
         self.assertIn("PLAN_NOT_PORTFOLIO_READY", state.mode_reasons)
-        self.assertIn("REBALANCE_MODE_RELAXATION_IGNORED:FULL", state.ignored_overrides)
+        self.assertIn("REBALANCE_MODE_RELAXATION_IGNORED:DAILY_BUILD", state.ignored_overrides)
 
     def test_news_degraded_still_trades_normally_with_v11_factors(self):
         plan = _make_plan(
@@ -357,7 +393,7 @@ class InitializeExecutionTest(unittest.TestCase):
         ctx = _make_context(equity=1_000_000.0, cash=1_000_000.0, positions={})
         state = Agent().initialize_execution(ctx, plan)
         self.assertTrue(state.trading_enabled)
-        self.assertEqual(state.rebalance_mode, "FULL")
+        self.assertEqual(state.rebalance_mode, "DAILY_BUILD")
         self.assertIn("NEWS_DEGRADED_TRADING_WITH_FACTORS_ONLY:NEWS_DEGRADED", state.init_issues)
         self.assertGreater(len(state.draft_target_weights), 0)
 
@@ -481,7 +517,7 @@ class InitializeExecutionTest(unittest.TestCase):
         self.assertIn("INITIAL_HIGH_BUDGET_STAGED_BUILD:0.60", s1.init_issues)
         self.assertAlmostEqual(sum(s1.draft_target_weights.values()), 0.48, delta=0.02)
 
-        # 2) 次日（即使周中静默日）已持仓 0.48 >= 0.10 且 < 0.80 - 0.05 -> 触发 FULL 且 turn_fraction=1.0 补齐至 0.80
+        # 2) 次日已持仓 0.48 >= 0.10 且 < 0.80 - 0.05 -> 触发 DAILY_BUILD 且 turn_fraction=1.0 补齐至 0.80
         day2_positions = {
             sym: _make_position(sym, quantity=round(w * 1_000_000.0 / 10.0), mark_price=10.0, weight=w, sellable_quantity=round(w * 1_000_000.0 / 10.0))
             for sym, w in s1.draft_target_weights.items()
@@ -489,7 +525,7 @@ class InitializeExecutionTest(unittest.TestCase):
         plan_day2 = _make_plan(is_weekly_rebalance_day=False, effective_budget=0.80)
         ctx_day2 = _make_context(equity=1_000_000.0, positions=day2_positions)
         s2 = agent.initialize_execution(ctx_day2, plan_day2)
-        self.assertEqual(s2.rebalance_mode, "FULL")
+        self.assertEqual(s2.rebalance_mode, "DAILY_BUILD")
         self.assertIn("INITIAL_OR_UNDERINVESTED_BUILD", s2.mode_reasons)
         self.assertAlmostEqual(s2.turn_fraction, 1.0, places=5)
         self.assertAlmostEqual(sum(s2.draft_target_weights.values()), 0.80, delta=0.02)

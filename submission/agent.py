@@ -33,6 +33,8 @@ if __package__:
         run_course_news_study,
     )
     from .portfolio import (
+        DAILY_MAX_NEW_ENTRIES,
+        DAILY_MIN_SCORE_MARGIN,
         DRIFT_BAND,
         KEEP_RANK,
         MAX_NAMES,
@@ -60,6 +62,8 @@ else:  # arena selfcheck 直接从 submission 目录加载 agent.py
         run_course_news_study,
     )
     from portfolio import (
+        DAILY_MAX_NEW_ENTRIES,
+        DAILY_MIN_SCORE_MARGIN,
         DRIFT_BAND,
         KEEP_RANK,
         MAX_NAMES,
@@ -147,6 +151,8 @@ class Plan(DailyPlan):
     keep_rank: int = KEEP_RANK
     stock_cap: float = STOCK_CAP
     drift_band: float = DRIFT_BAND
+    daily_max_new_entries: int = DAILY_MAX_NEW_ENTRIES
+    daily_min_score_margin: float = DAILY_MIN_SCORE_MARGIN
     category_caps: dict[str, float] = Field(default_factory=dict)
     industry_limits_applied: bool = False
 
@@ -157,6 +163,7 @@ class Plan(DailyPlan):
     news_weight: float = NEWS_ADJUSTMENT_WEIGHT
     weights_used: dict[str, float] = Field(default_factory=dict)
     all_scores_json: str = "{}"
+    all_news_scores_json: str = "{}"
     factor_coverage_json: str = "{}"
 
     # 新闻覆盖与独立风控摘要（不写入墙钟微差浮点，保证 fresh_instance 字节级确定性）
@@ -183,8 +190,8 @@ class Plan(DailyPlan):
 
 
 class State(ExecutionState):
-    # 1) 研究衔接与当日生效执行配置
-    schema_version: str = "v11-execution-state-v1"
+    # 1) 研究衔接与当日生效执行配置（方案 B：日频限额平滑调仓）
+    schema_version: str = "v11-execution-state-v2"
     initialized_at: datetime | None = None
     trading_date: str = ""
     research_status: str = "RESEARCH_DATA_PENDING"
@@ -200,6 +207,9 @@ class State(ExecutionState):
     dd_cap: float = 1.0
     effective_tightened: bool = False
     turn_fraction: float = 1.0
+    daily_max_new_entries: int = DAILY_MAX_NEW_ENTRIES
+    daily_min_score_margin: float = DAILY_MIN_SCORE_MARGIN
+    approved_new_entries: list[str] = Field(default_factory=list)
     category_caps: dict[str, float] = Field(default_factory=dict)
     require_category: bool = True
     max_names: int = MAX_NAMES
@@ -565,6 +575,8 @@ def to_plan(
         keep_rank=keep_rank,
         stock_cap=stock_cap,
         drift_band=drift_band,
+        daily_max_new_entries=DAILY_MAX_NEW_ENTRIES,
+        daily_min_score_margin=DAILY_MIN_SCORE_MARGIN,
         category_caps=category_caps,
         industry_limits_applied=False,
         ranked_symbols=ranked_symbols,
@@ -574,6 +586,7 @@ def to_plan(
         news_weight=news_weight,
         weights_used=weights_used,
         all_scores_json=all_scores_json,
+        all_news_scores_json=_compact_json({str(k): round(float(v), 6) for k, v in sorted(stock_news_map.items())}),
         factor_coverage_json=factor_coverage_json,
         news_status=news_status,
         news_method=news_method,
@@ -602,12 +615,12 @@ def feedback_text(plan: Plan) -> str:
     lines = [
         "# 夜间研究报告（V11 股池 + 因子 + 新闻 + 市场预算）",
         "",
-        f"- 交易日：{plan.trading_date}（{'周更调仓日' if plan.is_weekly_rebalance_day else '周中静默观察日'}；本周锚点：{plan.weekly_anchor_date or '—'}）",
+        f"- 交易日：{plan.trading_date}（{'周更底池刷新日' if plan.is_weekly_rebalance_day else '日常限额平滑调仓日'}；本周底池锚点：{plan.weekly_anchor_date or '—'}）",
         f"- 数据截止：{plan.data_cutoff}；完整行情：{plan.price_date}；成分快照：{plan.snapshot_date}",
         f"- 研究状态：{plan.status}；组合就绪：{plan.portfolio_ready}；新闻已接入：{plan.news_integrated}（{plan.news_status} / {plan.news_method or '—'}）",
         f"- 股池规模：E={plan.eligible_count}，W={len(plan.base_pool)}，替补={len(plan.reserve_pool)}，新闻候选C={len(plan.event_candidates)}，W+C={len(plan.daily_research_universe)}",
         f"- 市场状态：{plan.market_regime or '待补'}（前日：{plan.prev_market_regime or '—'}，过热限仓：{plan.overheat_cap_tag}）",
-        f"- 连续仓位预算：{plan.effective_budget:.1%}（原始：{plan.raw_budget:.1%}）；单股上限：{plan.stock_cap:.0%}；最多持仓：{plan.max_names} 只；行业限额：{'已启用' if plan.industry_limits_applied else '未启用（平台无个股申万行业映射）'}",
+        f"- 连续仓位预算：{plan.effective_budget:.1%}（原始：{plan.raw_budget:.1%}）；单股上限：{plan.stock_cap:.0%}；最多持仓：{plan.max_names} 只；方案 B 日频护栏：日常最多新进 {plan.daily_max_new_entries} 只、普通换股分差 ≥ {plan.daily_min_score_margin:.2f}；行业限额：{'已启用' if plan.industry_limits_applied else '未启用（平台无个股申万行业映射）'}",
         f"- 新闻覆盖：短窗口可见 {news_cov.get('visible_documents', 0)} 篇，匹配 {news_cov.get('matching_documents', 0)} 篇，LLM回执 {news_cov.get('llm_acknowledged_documents', 0)} 篇（接力跳过 {news_cov.get('carried_over_skipped_documents', 0)} 篇），规则扫描 {news_cov.get('rule_scanned_documents', 0)} 篇，正文降级日 {len(news_cov.get('body_degraded_dates') or [])} 天；长窗口风险扫描 {news_cov.get('long_risk_scanned_days', 0)} 天命中 {news_cov.get('long_risk_candidate_hits', 0)} 条（补拉正文 {len(news_cov.get('long_risk_body_days') or [])} 天）",
         f"- 合并风控触发：仓位受限/止损 {len(risk_caps)} 只，禁止新增/冷却 {len(no_inc)} 只，新闻极端退出 {len(news_exits)} 只，新闻观察 {len(news_watches)} 只；20日ADV覆盖 {len(adv_map)} 只。",
         f"- 分类行情截至 {plan.style_price_date}；两分位均≤{plan.defensive_threshold:.0%}为相对防御型，任一≥{plan.high_risk_threshold:.0%}为高风险型。",
@@ -876,6 +889,14 @@ class Agent(ArenaAgent):
             for sym, val in adv_20d_raw.items()
             if isinstance(val, (int, float)) and not isinstance(val, bool)
         }
+        news_scores_map: dict[str, float] = {}
+        all_news_raw = _parse_plan_json(getattr(plan, "all_news_scores_json", "{}"), {})
+        for sym, val in all_news_raw.items():
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                news_scores_map[str(sym)] = float(val)
+        for sym, val in (getattr(plan, "news_scores", None) or {}).items():
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                news_scores_map[str(sym)] = float(val)
 
         raw_params = _read_optional_init_parameters()
         premarket = build_premarket_plan(
@@ -896,10 +917,13 @@ class Agent(ArenaAgent):
             plan_risk_caps=plan_risk_caps,
             plan_no_increase=plan_no_increase,
             plan_news_exits=plan_news_exits,
+            news_scores=news_scores_map,
             max_names=int(getattr(plan, "max_names", MAX_NAMES)),
             keep_rank=int(getattr(plan, "keep_rank", KEEP_RANK)),
             stock_cap=float(getattr(plan, "stock_cap", STOCK_CAP)),
             drift_band=float(getattr(plan, "drift_band", DRIFT_BAND)),
+            daily_max_new_entries=int(getattr(plan, "daily_max_new_entries", DAILY_MAX_NEW_ENTRIES)),
+            daily_min_score_margin=float(getattr(plan, "daily_min_score_margin", DAILY_MIN_SCORE_MARGIN)),
             raw_parameters_json=raw_params,
             require_category=True,
             adv_20d=adv_20d_map,
@@ -922,6 +946,9 @@ class Agent(ArenaAgent):
             dd_cap=float(premarket["dd_cap"]),
             effective_tightened=bool(premarket["effective_tightened"]),
             turn_fraction=float(premarket["turn_fraction"]),
+            daily_max_new_entries=int(premarket["daily_max_new_entries"]),
+            daily_min_score_margin=float(premarket["daily_min_score_margin"]),
+            approved_new_entries=list(premarket["approved_new_entries"]),
             category_caps=dict(premarket["category_caps"]),
             require_category=bool(premarket["require_category"]),
             max_names=int(premarket["max_names"]),

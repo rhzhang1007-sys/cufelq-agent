@@ -15,7 +15,7 @@ import pandas as pd
 # 一、A12 组合与风控参数（研究试验值，单一来源）
 # ======================================================================
 
-PORTFOLIO_VERSION = "v11-a12-portfolio"
+PORTFOLIO_VERSION = "v11-planb-daily-capped"
 
 ENABLE_DOWN_65 = True
 ENABLE_UP_ATTACK = True
@@ -543,13 +543,15 @@ def build_targets(
     require_category: bool = True,
     require_industry: bool | None = None,
     allow_topup: bool = True,
+    force_keep=(),
 ) -> tuple[dict[str, float], dict[str, str]]:
     """生成完整目标权重字典与逐股原因。
 
     修正记录：
     1. 显式接收 params，彻底移除全局变量 g.cur；
     2. 当 industries 为空且未强制要求时，自动关闭行业上限校验（适配课程平台无个股行业表）；
-    3. 修复 A12 BUDGET_TOPUP 阶段漏检 no_increase 与 risk_caps[s] 单股风险上限的漏洞。
+    3. 修复 A12 BUDGET_TOPUP 阶段漏检 no_increase 与 risk_caps[s] 单股风险上限的漏洞；
+    4. 支持 force_keep（供方案 B 日频限额平滑调仓保护当日未获替换的老仓，只保留不加仓）。
     """
     industries = industries or {}
     if require_industry is None:
@@ -558,6 +560,7 @@ def build_targets(
     no_increase_set = set(no_increase)
     can_buy_set = set(can_buy)
     universe_set = set(universe)
+    force_keep_set = set(force_keep)
     cfg = params or build_exec_params(regime)
     stock_cap = float(cfg["stock_cap"])
     max_names = int(cfg["max_names"])
@@ -594,7 +597,15 @@ def build_targets(
         s for s in ranked[:keep_rank]
         if current.get(s, 0.0) > 0 and risk_caps.get(s, stock_cap) > 1e-6
     ]
-    order = list(dict.fromkeys(retained + ranked))
+    extra_keep = [
+        s for s in sorted(force_keep_set)
+        if s in universe_set
+        and current.get(s, 0.0) > 0
+        and risk_caps.get(s, stock_cap) > 1e-6
+        and s not in retained
+    ]
+    extra_keep_set = set(extra_keep)
+    order = list(dict.fromkeys(retained + extra_keep + ranked))
     unit = min(stock_cap, eff_budget / max_names) if max_names > 0 else stock_cap
 
     for s in order:
@@ -612,7 +623,7 @@ def build_targets(
         if ceiling <= 1e-6:
             reasons[s] = "STOCK_RISK_CAP"
             continue
-        if s in no_increase_set or s not in can_buy_set:
+        if s in no_increase_set or s not in can_buy_set or s in extra_keep_set:
             ceiling = min(ceiling, current.get(s, 0.0))
         room, limit = allocation_room(
             s, targets, styles, industries, regime, eff_budget, cfg,
@@ -622,6 +633,8 @@ def build_targets(
         targets[s] = base + (extra if extra > 1e-12 else 0.0)
         if room + 1e-12 < ceiling - base:
             reasons[s] = limit
+        elif s in extra_keep_set:
+            reasons[s] = "DAILY_CAP_KEEP"
         elif ceiling < unit:
             reasons[s] = "BUY_DIRECTION_OR_NO_INCREASE" if s not in can_buy_set or s in no_increase_set else "STOCK_RISK_CAP"
         else:
@@ -645,12 +658,12 @@ def build_targets(
                 reasons[s] = "DRIFT_BAND"
 
     # 预算补足（BUDGET_TOPUP）：修复 A12 漏检 no_increase 与 risk_caps[s] 单股风险上限的问题；
-    # 若存在锁仓待退风险股，allow_topup=False 自动暂停激进补满。
+    # 若存在锁仓待退风险股，allow_topup=False 自动暂停激进补满；force_keep 老仓不参与顶仓。
     if allow_topup and can_buy_set and sum(targets.values()) < eff_budget - 0.02:
         for s in order:
             if sum(targets.values()) >= eff_budget - 1e-4:
                 break
-            if s not in can_buy_set or s in no_increase_set:
+            if s not in can_buy_set or s in no_increase_set or s in extra_keep_set:
                 continue
             per_stock_limit = min(stock_cap, risk_caps.get(s, stock_cap))
             if per_stock_limit <= 1e-6:
@@ -682,18 +695,20 @@ def build_targets(
 
 
 # ======================================================================
-# 五、开盘前初始化（initialize_execution）纯函数：参数校验、账户盘点与草案生成
+# 五、方案 B（日频限额平滑调仓）与开盘前初始化（initialize_execution）纯函数
 # ======================================================================
 
 UNDER_INVESTED_GAP = 0.05
-MIDWEEK_OVEREXPOSURE_GAP = 0.03
-INITIAL_BUILD_CURRENT_MAX = 0.10           # 开盘总仓位 < 10% 视为空仓/首日启动建仓
+DAILY_MAX_NEW_ENTRIES = 2                   # 正常持仓日每日最多新进 2 只新股
+DAILY_MIN_SCORE_MARGIN = 0.05               # 普通换股：新股综合分须高出被换老股 >= 0.05（负面新闻老仓免除此门槛）
+INITIAL_BUILD_CURRENT_MAX = 0.10            # 开盘总仓位 < 10% 视为空仓/首日启动建仓
 INITIAL_BUILD_HIGH_BUDGET_THRESHOLD = 0.50  # 有效预算 > 50% 视为高预算
 INITIAL_BUILD_FIRST_DAY_FRACTION = 0.60     # 高预算首日先建 60% × effective_budget，次日自动补齐至 100%
 REBALANCE_MODE_PRIORITY: dict[str, int] = {
     "HOLD_ONLY": 0,
     "RISK_ONLY": 1,
-    "FULL": 2,
+    "DAILY_CAPPED": 2,
+    "DAILY_BUILD": 3,
 }
 ALLOWED_INIT_PARAM_KEYS = frozenset({
     "trading_enabled",
@@ -705,6 +720,8 @@ ALLOWED_INIT_PARAM_KEYS = frozenset({
     "symbol_caps",
     "turn_fraction",
     "nav_history",
+    "daily_max_new_entries",
+    "daily_min_score_margin",
 })
 
 
@@ -736,6 +753,8 @@ def parse_initialization_parameters(raw_text: str | None) -> dict[str, object]:
         "symbol_caps": {},
         "turn_fraction": None,
         "nav_history": [],
+        "daily_max_new_entries": None,
+        "daily_min_score_margin": None,
         "applied_overrides": [],
         "ignored_overrides": [],
     }
@@ -774,7 +793,7 @@ def parse_initialization_parameters(raw_text: str | None) -> dict[str, object]:
         else:
             ignored.append("INVALID_TYPE:trading_enabled")
 
-    # 2) rebalance_mode_override: HOLD_ONLY | RISK_ONLY | FULL（后续在模式判定中严格只紧不松）
+    # 2) rebalance_mode_override: HOLD_ONLY | RISK_ONLY | DAILY_CAPPED | DAILY_BUILD（严格只紧不松）
     if "rebalance_mode_override" in parsed:
         val = parsed["rebalance_mode_override"]
         if isinstance(val, str) and val.upper() in REBALANCE_MODE_PRIORITY:
@@ -882,6 +901,24 @@ def parse_initialization_parameters(raw_text: str | None) -> dict[str, object]:
         else:
             ignored.append("INVALID_TYPE:nav_history")
 
+    # 10) daily_max_new_entries: [0, DAILY_MAX_NEW_ENTRIES]，仅允许收紧每日新进上限
+    if "daily_max_new_entries" in parsed:
+        val = parsed["daily_max_new_entries"]
+        if isinstance(val, int) and not isinstance(val, bool) and 0 <= val <= DAILY_MAX_NEW_ENTRIES:
+            result["daily_max_new_entries"] = val
+            applied.append(f"daily_max_new_entries={val}")
+        else:
+            ignored.append("INVALID_VALUE:daily_max_new_entries")
+
+    # 11) daily_min_score_margin: [DAILY_MIN_SCORE_MARGIN, 1.0]，仅允许提高换股分差门槛
+    if "daily_min_score_margin" in parsed:
+        f = _as_finite_float(parsed["daily_min_score_margin"])
+        if f is not None and DAILY_MIN_SCORE_MARGIN <= f <= 1.0:
+            result["daily_min_score_margin"] = f
+            applied.append(f"daily_min_score_margin={f:.4f}")
+        else:
+            ignored.append("INVALID_VALUE:daily_min_score_margin")
+
     result["applied_overrides"] = applied[:100]
     result["ignored_overrides"] = ignored[:100]
     return result
@@ -988,23 +1025,19 @@ def determine_rebalance_mode(
     equity_ok: bool,
     remaining_rebalances: int,
     stale_symbols: list[str] | tuple[str, ...],
-    is_weekly_rebalance_day: bool,
-    market_regime: str | None,
-    regime_tightened: bool,
     current_total_weight: float,
     effective_budget: float,
-    pending_exit_symbols: list[str] | tuple[str, ...],
-    risk_breach_positions: list[str] | tuple[str, ...],
+    has_positions: bool = True,
     manual_trading_enabled: bool | None = None,
     mode_override: str | None = None,
 ) -> tuple[str, list[str], list[str]]:
-    """按方案 1 判定当日调仓模式（FULL / RISK_ONLY / HOLD_ONLY）。
+    """按方案 B（日频限额平滑调仓）判定当日调仓模式（DAILY_BUILD / DAILY_CAPPED / RISK_ONLY / HOLD_ONLY）。
 
     规则：
     - 任何硬门禁不满足（人工暂停、权益异常、无剩余额度、估价过时、研究未就绪）→ HOLD_ONLY；
-    - 周更调仓日或空仓/严重欠配（current_total < effective_budget - 5%）→ FULL；
-    - 周中静默日：默认 HOLD_ONLY；若遇 CRASH、预算显著收紧、存在待退出/超限老仓、或总仓位超出有效预算 3% 以上 → RISK_ONLY；
-    - 人工 mode_override 严格遵守“只紧不松”原则。
+    - 空仓启动或严重欠配（current_total < effective_budget - 5%）→ DAILY_BUILD（不受每日 2 只新进上限约束，确保及时建仓/次日补齐）；
+    - 其余正常交易日 → DAILY_CAPPED（每日按最新 V11+新闻综合分执行限额平滑调仓，强制风控退出不设限，普通新进 <= 2 只且分差 >= 0.05）；
+    - 人工 mode_override 严格遵守“只紧不松”原则（HOLD_ONLY < RISK_ONLY < DAILY_CAPPED < DAILY_BUILD）。
     """
     reasons: list[str] = []
     ignored: list[str] = []
@@ -1022,30 +1055,12 @@ def determine_rebalance_mode(
 
     if reasons:
         mode = "HOLD_ONLY"
-    elif is_weekly_rebalance_day:
-        mode = "FULL"
-        reasons.append("WEEKLY_REBALANCE_DAY")
-    elif current_total_weight < effective_budget - UNDER_INVESTED_GAP:
-        mode = "FULL"
+    elif (not has_positions) or (current_total_weight < effective_budget - UNDER_INVESTED_GAP):
+        mode = "DAILY_BUILD"
         reasons.append("INITIAL_OR_UNDERINVESTED_BUILD")
     else:
-        risk_triggers: list[str] = []
-        if market_regime == "CRASH":
-            risk_triggers.append("MIDWEEK_CRASH_BUDGET_REDUCTION")
-        if regime_tightened:
-            risk_triggers.append("MIDWEEK_BUDGET_TIGHTENED")
-        if pending_exit_symbols:
-            risk_triggers.append("MIDWEEK_PENDING_EXITS")
-        if risk_breach_positions:
-            risk_triggers.append("MIDWEEK_RISK_CAP_BREACH")
-        if current_total_weight > effective_budget + MIDWEEK_OVEREXPOSURE_GAP:
-            risk_triggers.append("MIDWEEK_EXPOSURE_ABOVE_BUDGET")
-        if risk_triggers:
-            mode = "RISK_ONLY"
-            reasons.extend(risk_triggers)
-        else:
-            mode = "HOLD_ONLY"
-            reasons.append("MIDWEEK_SILENT_WATCH")
+        mode = "DAILY_CAPPED"
+        reasons.append("DAILY_CAPPED_SMOOTH_REBALANCE")
 
     if mode_override in REBALANCE_MODE_PRIORITY:
         if REBALANCE_MODE_PRIORITY[mode_override] < REBALANCE_MODE_PRIORITY[mode]:
@@ -1057,6 +1072,133 @@ def determine_rebalance_mode(
     return mode, reasons, ignored
 
 
+def build_daily_capped_targets(
+    *,
+    regime: str | None,
+    scores: dict[str, float],
+    universe,
+    research,
+    styles: dict[str, str | None],
+    current: dict[str, float],
+    locked: dict[str, float],
+    can_buy,
+    risk_caps: dict[str, float] | None = None,
+    no_increase=(),
+    exit_set=(),
+    news_scores: dict[str, float] | None = None,
+    tightened: bool = False,
+    budget: float | None = None,
+    params: dict[str, object] | None = None,
+    require_category: bool = True,
+    allow_topup: bool = True,
+    daily_max_new_entries: int = DAILY_MAX_NEW_ENTRIES,
+    daily_min_score_margin: float = DAILY_MIN_SCORE_MARGIN,
+) -> tuple[dict[str, float], dict[str, str], list[str]]:
+    """方案 B 核心：先算当日理想目标，再对非风控替换施加【每日最多新进 2 只 + 最小综合分差 0.05】护栏。
+
+    说明：
+    - 强制风控退出（调出中证500、技术止损、新闻 EXIT_WHEN_SELLABLE、人工 exit_symbols）永不受限；
+    - 原本不满 MAX_NAMES 或强制退出腾出的空位可优先买入新股（仍受每日新进上限约束）；
+    - 普通满仓换股要求新股综合分高出被换老股 >= daily_min_score_margin（若老股带负面新闻 news_score < 0 则免除此分差门槛）。
+    """
+    ideal_targets, ideal_reasons = build_targets(
+        regime=regime,
+        scores=scores,
+        universe=universe,
+        research=research,
+        styles=styles,
+        industries=None,
+        current=current,
+        locked=locked,
+        can_buy=can_buy,
+        risk_caps=risk_caps,
+        no_increase=no_increase,
+        tightened=tightened,
+        budget=budget,
+        params=params,
+        require_category=require_category,
+        require_industry=False,
+        allow_topup=allow_topup,
+    )
+    risk_caps_map = risk_caps or {}
+    news_map = news_scores or {}
+    universe_set = set(universe)
+    exit_syms = set(exit_set)
+    cfg = params or build_exec_params(regime)
+    stock_cap = float(cfg["stock_cap"])
+    max_names = int(cfg["max_names"])
+    max_entries = max(0, int(daily_max_new_entries))
+    min_margin = max(0.0, float(daily_min_score_margin))
+
+    def _is_mandatory_exit(sym: str) -> bool:
+        return (
+            sym not in universe_set
+            or sym in exit_syms
+            or risk_caps_map.get(sym, stock_cap) <= 1e-6
+        )
+
+    mandatory_exits = [s for s in current if _is_mandatory_exit(s)]
+    discretionary_exits = sorted(
+        [
+            s for s in current
+            if not _is_mandatory_exit(s)
+            and ideal_targets.get(s, 0.0) <= 1e-6
+            and locked.get(s, 0.0) <= 1e-6
+        ],
+        key=lambda s: (scores.get(s, -1.0), s),
+    )
+    proposed_new = sorted(
+        [s for s, w in ideal_targets.items() if w > 1e-6 and current.get(s, 0.0) <= 1e-6],
+        key=lambda s: (-scores.get(s, -1.0), s),
+    )
+
+    if not discretionary_exits and len(proposed_new) <= max_entries:
+        return ideal_targets, ideal_reasons, proposed_new
+
+    free_slots = max(0, max_names - (len(current) - len(mandatory_exits)))
+    approved_new: list[str] = []
+    approved_disc_exits: list[str] = []
+    disc_queue = list(discretionary_exits)
+
+    for cand in proposed_new:
+        if len(approved_new) >= max_entries:
+            break
+        if free_slots > 0:
+            approved_new.append(cand)
+            free_slots -= 1
+        elif disc_queue:
+            weakest = disc_queue[0]
+            old_sc = scores.get(weakest, 0.0)
+            new_sc = scores.get(cand, 0.0)
+            if (new_sc - old_sc >= min_margin) or (news_map.get(weakest, 0.0) < 0.0):
+                approved_new.append(cand)
+                approved_disc_exits.append(disc_queue.pop(0))
+
+    force_keep = [s for s in discretionary_exits if s not in approved_disc_exits]
+    restricted_can_buy = (set(current.keys()) | set(approved_new)) & set(can_buy)
+    targets, reasons = build_targets(
+        regime=regime,
+        scores=scores,
+        universe=universe,
+        research=research,
+        styles=styles,
+        industries=None,
+        current=current,
+        locked=locked,
+        can_buy=restricted_can_buy,
+        risk_caps=risk_caps,
+        no_increase=no_increase,
+        tightened=tightened,
+        budget=budget,
+        params=cfg,
+        require_category=require_category,
+        require_industry=False,
+        allow_topup=allow_topup,
+        force_keep=force_keep,
+    )
+    return targets, reasons, approved_new
+
+
 def _build_risk_only_targets(
     current: dict[str, float],
     locked: dict[str, float],
@@ -1066,7 +1208,7 @@ def _build_risk_only_targets(
     effective_budget: float,
     stock_cap: float,
 ) -> tuple[dict[str, float], dict[str, str]]:
-    """周中 RISK_ONLY 模式：仅执行退出、单股风控减仓与总预算收缩，绝不新买或加仓。"""
+    """人工收紧 RISK_ONLY 模式：仅执行退出、单股风控减仓与总预算收缩，绝不新买或加仓。"""
     targets: dict[str, float] = {}
     reasons: dict[str, str] = {}
 
@@ -1085,7 +1227,7 @@ def _build_risk_only_targets(
             elif floor_w > cap_s + 1e-9:
                 reasons[s] = "LOCKED_ABOVE_RISK_CAP"
             else:
-                reasons[s] = "MIDWEEK_HOLD"
+                reasons[s] = "RISK_ONLY_HOLD"
 
     total = sum(targets.values())
     if total > effective_budget + 1e-9:
@@ -1097,7 +1239,7 @@ def _build_risk_only_targets(
             for s in adjustable:
                 cut = scale * (targets[s] - locked.get(s, 0.0))
                 targets[s] = max(locked.get(s, 0.0), targets[s] - cut)
-                if cut > 1e-6 and reasons.get(s) == "MIDWEEK_HOLD":
+                if cut > 1e-6 and reasons.get(s) == "RISK_ONLY_HOLD":
                     reasons[s] = "BUDGET_TIGHTEN_REDUCE"
 
     return targets, reasons
@@ -1156,7 +1298,6 @@ def build_premarket_plan(
     plan_portfolio_ready: bool,
     plan_news_integrated: bool,
     plan_news_status: str,
-    is_weekly_rebalance_day: bool,
     market_regime: str | None,
     plan_effective_budget: float,
     plan_tightened: bool,
@@ -1168,10 +1309,14 @@ def build_premarket_plan(
     plan_risk_caps: dict[str, float],
     plan_no_increase: list[str] | tuple[str, ...] | set[str],
     plan_news_exits: list[str] | tuple[str, ...] | set[str],
+    is_weekly_rebalance_day: bool = False,
+    news_scores: dict[str, float] | None = None,
     max_names: int = MAX_NAMES,
     keep_rank: int = KEEP_RANK,
     stock_cap: float = STOCK_CAP,
     drift_band: float = DRIFT_BAND,
+    daily_max_new_entries: int = DAILY_MAX_NEW_ENTRIES,
+    daily_min_score_margin: float = DAILY_MIN_SCORE_MARGIN,
     raw_parameters_json: str | None = None,
     require_category: bool = True,
     adv_20d: dict[str, float] | None = None,
@@ -1179,7 +1324,8 @@ def build_premarket_plan(
     max_adv_participation: float = MAX_ORDER_ADV_PARTICIPATION,
     min_adv_yuan: float = MIN_ADV_YUAN,
 ) -> dict[str, object]:
-    """串联开盘前参数校验、账户盘点、模式判定与目标组合草案生成（无状态纯函数）。"""
+    """串联方案 B 开盘前参数校验、账户盘点、模式判定与目标组合草案生成（无状态纯函数）。"""
+    del is_weekly_rebalance_day  # 方案 B 每日按最新分平滑调仓，周锚点仅用于股池底座刷新
     init_issues: list[str] = []
     params = parse_initialization_parameters(raw_parameters_json)
     applied_overrides = list(params["applied_overrides"])
@@ -1187,6 +1333,13 @@ def build_premarket_plan(
 
     if params["present"] and not params["valid_json"]:
         init_issues.append("INIT_PARAMETERS_JSON_INVALID_IGNORED")
+
+    eff_daily_max_new = int(daily_max_new_entries)
+    if params["daily_max_new_entries"] is not None:
+        eff_daily_max_new = min(eff_daily_max_new, int(params["daily_max_new_entries"]))
+    eff_daily_min_margin = float(daily_min_score_margin)
+    if params["daily_min_score_margin"] is not None:
+        eff_daily_min_margin = max(eff_daily_min_margin, float(params["daily_min_score_margin"]))
 
     # 1) 合并单股风控约束（Plan ∩ parameters.json，严格只紧不松）
     merged_risk_caps: dict[str, float] = {str(k): float(v) for k, v in (plan_risk_caps or {}).items()}
@@ -1269,7 +1422,7 @@ def build_premarket_plan(
     if plan_portfolio_ready and (not plan_news_integrated or plan_news_status != "NEWS_READY"):
         init_issues.append(f"NEWS_DEGRADED_TRADING_WITH_FACTORS_ONLY:{plan_news_status}")
 
-    # 4) 判定当日调仓模式
+    # 4) 按方案 B 判定当日调仓模式
     remaining_rebalances = int(getattr(rebalance_policy, "remaining_rebalances", 0))
     max_rebalances_per_day = int(getattr(rebalance_policy, "max_rebalances_per_day", 0))
     min_interval_minutes = int(getattr(rebalance_policy, "min_interval_minutes", 0))
@@ -1280,13 +1433,9 @@ def build_premarket_plan(
         equity_ok=acct["equity_ok"],
         remaining_rebalances=remaining_rebalances,
         stale_symbols=acct["stale_symbols"],
-        is_weekly_rebalance_day=is_weekly_rebalance_day,
-        market_regime=market_regime,
-        regime_tightened=effective_tightened,
         current_total_weight=current_total_weight,
         effective_budget=eff_budget,
-        pending_exit_symbols=acct["pending_exit_symbols"],
-        risk_breach_positions=acct["risk_breach_positions"],
+        has_positions=bool(current_weights),
         manual_trading_enabled=params["trading_enabled"],
         mode_override=params["rebalance_mode_override"],
     )
@@ -1297,7 +1446,7 @@ def build_premarket_plan(
     if params["turn_fraction"] is not None:
         turn_fraction = float(params["turn_fraction"])
     elif (
-        mode == "FULL"
+        mode == "DAILY_BUILD"
         and current_total_weight < INITIAL_BUILD_CURRENT_MAX
         and eff_budget > INITIAL_BUILD_HIGH_BUDGET_THRESHOLD
     ):
@@ -1307,6 +1456,7 @@ def build_premarket_plan(
         init_issues.append(f"INITIAL_HIGH_BUDGET_STAGED_BUILD:{turn_fraction:.2f}")
     else:
         turn_fraction = 1.0
+
     category_caps_eff = dict(plan_category_caps) if plan_category_caps else dict(
         CATEGORY_CAP.get(market_regime or "FLAT", CATEGORY_CAP["FLAT"])
     )
@@ -1320,6 +1470,7 @@ def build_premarket_plan(
         "drift_band": float(drift_band),
     }
 
+    approved_new_entries: list[str] = []
     if mode == "HOLD_ONLY":
         raw_targets = dict(current_weights)
         draft_reasons = {s: "HOLD_ONLY_MODE" for s in sorted(current_weights)}
@@ -1333,7 +1484,7 @@ def build_premarket_plan(
             effective_budget=eff_budget,
             stock_cap=stock_cap,
         )
-    else:  # FULL
+    elif mode == "DAILY_BUILD":
         raw_targets, draft_reasons = build_targets(
             regime=market_regime,
             scores=scores,
@@ -1352,6 +1503,41 @@ def build_premarket_plan(
             require_category=require_category,
             require_industry=False,
             allow_topup=allow_topup,
+        )
+        approved_new_entries = [s for s, w in raw_targets.items() if w > 1e-6 and current_weights.get(s, 0.0) <= 1e-6]
+        if turn_fraction < 1.0 - 1e-9:
+            raw_targets = _apply_turn_fraction(
+                current=current_weights,
+                targets=raw_targets,
+                locked=locked_weights,
+                risk_caps=merged_risk_caps,
+                exit_set=merged_exits,
+                eligible_set=eligible_set,
+                stock_cap=stock_cap,
+                effective_budget=eff_budget,
+                turn_fraction=turn_fraction,
+            )
+    else:  # DAILY_CAPPED
+        raw_targets, draft_reasons, approved_new_entries = build_daily_capped_targets(
+            regime=market_regime,
+            scores=scores,
+            universe=eligible,
+            research=research_universe,
+            styles=styles,
+            current=current_weights,
+            locked=locked_weights,
+            can_buy=eligible,
+            risk_caps=merged_risk_caps,
+            no_increase=merged_no_increase,
+            exit_set=merged_exits,
+            news_scores=news_scores,
+            tightened=effective_tightened,
+            budget=eff_budget,
+            params=exec_params,
+            require_category=require_category,
+            allow_topup=allow_topup,
+            daily_max_new_entries=eff_daily_max_new,
+            daily_min_score_margin=eff_daily_min_margin,
         )
         if turn_fraction < 1.0 - 1e-9:
             raw_targets = _apply_turn_fraction(
@@ -1393,6 +1579,10 @@ def build_premarket_plan(
         abs(draft_target_weights.get(s, 0.0) - current_weights.get(s, 0.0)) > 1e-4
         for s in all_delta_syms
     )
+    # 方案 B 静默防噪音：若经 DRIFT_BAND 与日频上限裁剪后无实质变动，直接降为 HOLD_ONLY 不发单
+    if mode == "DAILY_CAPPED" and not has_actionable_delta:
+        mode = "HOLD_ONLY"
+        mode_reasons.append("DAILY_NO_MATERIAL_DELTA")
     trading_enabled = mode != "HOLD_ONLY"
 
     return {
@@ -1404,6 +1594,9 @@ def build_premarket_plan(
         "dd_cap": round(dd_cap, 6),
         "effective_tightened": effective_tightened,
         "turn_fraction": round(turn_fraction, 6),
+        "daily_max_new_entries": eff_daily_max_new,
+        "daily_min_score_margin": round(eff_daily_min_margin, 6),
+        "approved_new_entries": sorted(approved_new_entries)[:50],
         "category_caps": {str(k): round(float(v), 6) for k, v in sorted(category_caps_eff.items())},
         "require_category": bool(require_category),
         "max_names": int(max_names),
