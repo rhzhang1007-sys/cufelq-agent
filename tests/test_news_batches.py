@@ -34,10 +34,10 @@ class ReviewingClient:
 
 
 class NewsBatchTest(unittest.TestCase):
-    def test_50_news_are_not_truncated_to_24(self):
+    def test_50_news_are_not_truncated_to_single_batch(self):
         model = ReviewingClient()
         result = extract_events_batched(source(),COMPANIES,'2026-11-11',model,900)
-        self.assertEqual(model.calls,3)
+        self.assertEqual(model.calls,9)
         self.assertEqual(result['coverage']['llm_acknowledged_documents'],50)
         self.assertEqual(result['coverage']['omitted_documents'],0)
         self.assertFalse(result['truncated'])
@@ -53,8 +53,8 @@ class NewsBatchTest(unittest.TestCase):
         model = ReviewingClient(elapsed)
         result = extract_events_batched(source(),COMPANIES,'2026-11-11',model,900,clock=lambda:elapsed[0])
         self.assertEqual(model.calls,1)
-        self.assertEqual(result['coverage']['llm_acknowledged_documents'],24)
-        self.assertEqual(len(result['coverage']['unreviewed_document_ids']),26)
+        self.assertEqual(result['coverage']['llm_acknowledged_documents'],6)
+        self.assertEqual(len(result['coverage']['unreviewed_document_ids']),44)
         self.assertIn('PLANNING_TIME_BUDGET_NO_MORE_MODEL_CALLS',result['issues'])
 
     def test_model_failure_is_not_automatically_retried_for_all_batches(self):

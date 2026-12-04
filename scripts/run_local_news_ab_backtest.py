@@ -281,7 +281,13 @@ class DiskCachedLLMClient:
         if self.verbose:
             print(f"    [LLM {self.current_day_label} 第{self.day_call_seq}批] 正在调用真实模型（prompt={len(prompt.encode('utf-8'))/1024:.1f}KB）...", flush=True)
         t_call = clock_time.monotonic()
-        res = self.inner.generate_json(prompt, schema=schema, **kwargs)
+        try:
+            res = self.inner.generate_json(prompt, schema=schema, **kwargs)
+        except Exception as exc:
+            dt = clock_time.monotonic() - t_call
+            if self.verbose:
+                print(f"    [LLM {self.current_day_label} 第{self.day_call_seq}批] ❌ 失败（耗时 {dt:.1f}s）: {str(getattr(exc, 'error_info', exc))[:220]}", flush=True)
+            raise
         dt = clock_time.monotonic() - t_call
         p.write_text(
             json.dumps({"content": res.content, "raw_text": getattr(res, "raw_text", "")}, ensure_ascii=False),

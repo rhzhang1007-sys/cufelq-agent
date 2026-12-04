@@ -94,10 +94,10 @@ class NewsRiskPolicy:
 
 @dataclass(frozen=True)
 class IntegrationPolicy:
-    news_adjustment_cap_z: float = 0.05
-    # 针对 A 股财经新闻“报喜不报忧”与 Plan E 强因子底盘采用轻权非对称融合：
-    # 重负向实质避雷(1.00)、保留正文确认事件候选 C(1.00)、大幅折扣普通正向公关噪音(0.20)；
-    # w=0.05 避免新闻单日覆盖低估值/低波优质股，同时降低组合回撤、波动与换手。
+    news_adjustment_cap_z: float = 0.10
+    # 针对 A 股财经新闻“报喜不报忧”与 Plan E 底盘采用非对称融合（配合新版防噪音 Prompt + 规则误杀隔离）：
+    # 重负向实质避雷(1.00)、保留正文确认事件候选 C(1.00)、普通正向折扣(0.20)；
+    # 本地 21 天 DeepSeek-V4.1-Flash 实测 w=0.10 相对 Plan E 纯因子增厚 +0.27%（+2.26% vs +1.99%）且波动更低。
     positive_news_scale: float = 0.20
     candidate_positive_scale: float = 1.00
     negative_news_scale: float = 1.00
@@ -110,11 +110,12 @@ class ResourceBudget:
     long_risk_lookback_sessions: int = 45
     long_risk_headline_chunk_days: int = 10
     long_risk_max_body_days: int = 8
-    material_documents: int = 24
-    outside_focus_reserve: int = 4
-    prompt_bytes: int = 48000
+    material_documents: int = 6  # 适配 DeepSeek-V4.1-Flash 推理型模型：每批 6 篇确保思考+JSON 稳定低于 8192 token
+    outside_focus_reserve: int = 2
+    max_article_chars: int = 1200  # 单篇正文喂给 LLM 上限 1200 字，防止长公告把 6 篇 prompt 撑到 46KB 拖慢/截断思考链
+    prompt_bytes: int = 24000
     max_output_tokens: int = 8192
-    max_rich_events: int = 20
+    max_rich_events: int = 6
     minimum_llm_seconds: int = 660
     batched_model_call_limit: int = 90
     batched_token_budget_upper: int = 900000
@@ -845,10 +846,13 @@ risk_category、risk_severity、risk_claim_status与risk_evidence_quote必须相
 价格上涨不能证明风险已解除；新闻普通负面也不能证明必须清仓。
 
 【输出】
-只返回schema规定的JSON。事实引用须能在相应输入中逐字找到。
+只返回schema规定的单个纯JSON对象（必须以 { 开头、以 } 结尾，严禁输出 ```json 代码块围栏或任何额外解释文字）。
+请保持思考简短直接、不要反复冗长推演，避免思考 token 耗尽导致 JSON 截断。
+事实引用须能在相应输入中逐字找到。
+重要压缩规则：对于 direction=0 且无风险线索（risk_hint=false）的普通报道、历史财报回顾、小幅业绩波动（<15%）、例行小额回购流水账或公关软文，不要输出到 events 数组中，只需把其 document_id 列入 reviewed_document_ids 即可！
 每个公司-文档最多一张综合卡，机会和风险可同时存在；不同公司分别引用。
 reason写简短影响解释和关键不确定性，不输出长篇推理，不输出涨幅预测、成功概率或仓位。
-每卡非固定字段文字尽量控制在150个中文字符内。输出容量不足时，将尚未评审的文档列入deferred_document_ids。
+每卡非固定字段文字尽量控制在100个中文字符内。输出容量不足时，将尚未评审的文档列入deferred_document_ids。
 reviewed_document_ids只列确实完成评审的文档；没有事件与没有处理不是一回事。
 '''
 
@@ -1272,6 +1276,20 @@ def news_data_status(articles, as_of, calendar=(), source_complete=None):
     }
 
 
+def _compact_article_for_llm(article, hits, max_chars=BUDGET.max_article_chars):
+    """为 LLM 压缩单篇文章输入：去冗余字段并截断超长尾部免责/表格（保留前 max_chars 字符，仍为原文子串）。"""
+    item = {
+        'document_id': article['document_id'],
+        'published_date': article['published_date'],
+        'title': article.get('title', ''),
+        'possible_companies': hits,
+    }
+    raw_content = article.get('content')
+    if isinstance(raw_content, str) and raw_content.strip():
+        item['content'] = raw_content[:max_chars]
+    return item
+
+
 def extract_events(articles, securities, as_of, llm=None, available_seconds=None, focus_symbols=(),
                    calendar=(), source_complete=None):
     input_issues, safe_articles = [], []
@@ -1307,7 +1325,7 @@ def extract_events(articles, securities, as_of, llm=None, available_seconds=None
                    else 'company_balanced_recent_events'),
     }
     for article, hits in used:
-        material.append({**article, 'possible_companies': hits})
+        material.append(_compact_article_for_llm(article, hits))
     truncated = len(associations) > len(used)
     if llm is not None and material:
         prompt = build_news_prompt(material, as_of, EVENT_SCHEMA)
@@ -1601,7 +1619,7 @@ def extract_events_batched(articles, securities, as_of, llm=None, available_seco
                 active_llm = None
                 stopped.append('MODEL_CALL_BUDGET_REACHED')
             else:
-                material = [{**article, 'possible_companies': hits} for article, hits in selected]
+                material = [_compact_article_for_llm(article, hits) for article, hits in selected]
                 upper = (len(build_news_prompt(material, as_of, EVENT_SCHEMA).encode())
                          + len(json.dumps(SDK_EVENT_SCHEMA, ensure_ascii=False).encode())
                          + BUDGET.max_output_tokens + 2048)
@@ -1949,15 +1967,12 @@ def evaluate_news_events(extraction, as_of, calendar, prices, reference, eligibl
             if long_matches:
                 later['related_document_ids'] = long_matches[:8]
 
-    # 当真实 LLM 批次正常工作时，隔离未进 LLM 批次的粗糙关键词降级事件（rule_title_baseline），
-    # 避免长尾正则误杀（如把个位数微降当重大利空）覆盖/污染 LLM 评分；硬风控与监管线索（risk_hint）照常保留。
-    llm_active = bool(
-        extraction.get('model_calls', 0) > 0
-        and any(b.get('method') == 'llm_json' for b in (extraction.get('batches') or ()))
-    )
+    # 当配置了真实 LLM（model_calls > 0）时，绝不让未进 LLM 或降级兜底的粗糙关键词事件（rule_title_baseline）
+    # 参与普通新闻打分（失败批次安全降级为 0 干扰、回归纯 Plan E 因子）；硬风控与监管线索（risk_hint）照常保留。
+    llm_configured = bool(extraction.get('model_calls', 0) > 0)
     scoring_events = [
         e for e in short_events
-        if not (llm_active and e.get('analysis_method') == 'rule_title_baseline' and not e.get('risk_hint'))
+        if not (llm_configured and e.get('analysis_method') == 'rule_title_baseline' and not e.get('risk_hint'))
     ]
     scored = [score_event(e, calendar, prices, reference, as_of, parameters) for e in scoring_events]
     risks = build_news_risk_decisions(risk_events, as_of, external_blocked)

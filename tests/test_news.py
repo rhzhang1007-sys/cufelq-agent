@@ -235,7 +235,7 @@ class NewsTest(unittest.TestCase):
         result = extract_events(sources, [COMPANY, other], '2026-11-12')
         self.assertIn('600002', {e['symbol'] for e in result['events']})
         self.assertTrue(result['truncated'])
-        self.assertEqual(result['coverage']['omitted_documents'], 7)
+        self.assertEqual(result['coverage']['omitted_documents'], 25)
 
     def test_focus_selection_reserves_capacity_for_outside_events(self):
         companies = [{'symbol': str(600100+i), 'name': f'焦点公司{i:02d}'} for i in range(30)]
@@ -243,8 +243,8 @@ class NewsTest(unittest.TestCase):
         focus = {c['symbol'] for c in companies[:25]}
         result = extract_events(sources, companies, '2026-11-12', focus_symbols=focus)
         selected = {e['symbol'] for e in result['events']}
-        self.assertEqual(len(selected & focus), 20)
-        self.assertEqual(len(selected - focus), 4)
+        self.assertEqual(len(selected & focus), 4)
+        self.assertEqual(len(selected - focus), 2)
 
     def test_public_research_body_is_not_silently_used_by_agent(self):
         source = article(content='补读正文包含另一公司与后来发生的事。')

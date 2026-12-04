@@ -172,7 +172,7 @@ def _make_plan(
 
 class InitializeExecutionTest(unittest.TestCase):
     def test_news_weight_aligned_to_015(self):
-        self.assertAlmostEqual(NEWS_ADJUSTMENT_WEIGHT, 0.05)
+        self.assertAlmostEqual(NEWS_ADJUSTMENT_WEIGHT, 0.10)
 
     def test_parse_initialization_parameters_whitelist_and_malformed_inputs(self):
         empty = parse_initialization_parameters(None)
