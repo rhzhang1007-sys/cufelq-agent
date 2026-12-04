@@ -15,26 +15,25 @@
 | [项目交接](docs/项目交接.md) | 历史演进记录、文件地图与待办边界 |
 | [开发与验证](docs/开发与验证.md) | 联调操作命令、模型测试与故障排查 |
 | [环境与数据](docs/环境与数据.md) | Python / SDK 环境安装、18 类数据资源与字段口径 |
-| [流程源文件](docs/新闻完整流程.mmd) | Mermaid 流程图源文件 |
 
 ---
 
 ## 二、当前项目进度
 
-### 已完成：第一部分（`prepare_daily`）、第二部分（`initialize_execution`）与第三部分（`on_market_update`）全链路闭环
-`submission/` 已收敛为 **5 个职责单一、自包含可提交的业务模块**：
+### 已完成：第一部分（`prepare_daily`）、第二部分（`initialize_execution`）与第三部分（`on_market_update`）全链路 **Plan E + 非对称新闻融合** 闭环
+`submission/` 已收敛为 **5 个职责单一、自包含可提交的业务模块**，并已完整对齐 `student-pack-1203` 新版规范：
 
 | 模块 | 职责 |
 |---|---|
-| `submission/stock_pool.py` | 中证 500 主板合格范围 `E`（`60`/`00` + 剔除 ST）、MA60 趋势门槛 + ROE/CFOA 高质量豁免 + ROE 补齐、4 周有限历史重建、以合格主板为参照分母的 60 日下跌敏感度/波动率三类风险分类、学校 SDK 按月分片取数（已实证 `close * adjustment_factor` 复权方向与 `flow_unit_scale=10000.0`） |
-| `submission/factors.py` | 按 2018–2026 中证 500 102 期 IC 检验重构的 A12 V11 多因子体系（`low_vol`、`amt_cv`、`rev_20`、`rel_amt`、`roe`、`cfoa` 分状态权重，全域分位，无行业映射自动退化，CSMAR 合并 A 表防前视 TTM；线上实盘传入 `first_observed_at=context.data_cutoff` 应对实测 99% `DeclareDate` 缺失；与新闻分合成权重已对齐至 `0.15`） |
-| `submission/news.py` | 统一单文件新闻研究：10 交易日短窗口单日流式取数 + 四级大响应降级、45 交易日长窗口重大风险轻扫描、动态时间预算（`900s` 沙箱 ∩ `07:15` 截止）、Daily Exchange 跨日接力复用、分批 LLM 提取与引文校验、1~3 交易日超额收益市场反馈、三大独立出口（新闻分 `[-1, 1]`、事件候选 `C` 0–5 只、独立风险动作） |
-| `submission/portfolio.py` | 市场四态与 `VOL_TARGET` 18% 连续预算 + 60 日过热限仓 + 组合级回撤保护（无 `nav_history` 时按 `initial_nav=1.0` 自动兜底）、个股技术止损（含 7 日无状态止损冷却期）与 5 日过热禁加、20 日 ADV（1% POV / 1000 万元底线）流动性护栏、锁仓待退风险股预算折减、`parameters.json` 白名单只紧不松校验、**方案 B 日频限额平滑调仓**（`DAILY_BUILD` / `DAILY_CAPPED`：日常最多新进 2 只、普通换股分差 `≥ 0.05`、负面新闻老仓免除、高预算首日 60% 两日建仓）、以及**第三部分 `evaluate_intraday_decision`**（`09:35` 统一主调仓、成交后其余 45 轮严格 `HOLD`、必退风险股开板补卖、`PARTIAL` 缺口保护、防追高 `+6%` / 急跌止买 `-3%/-6%`、1% 现金安全垫、拒单冷却与 `14:45` 截止） |
-| `submission/agent.py` | SDK 三阶段完整入口：`prepare_daily` 输出冻结 `DailyPlan`（含 `adv_20d_json`、`all_news_scores_json`、`prev_closes_json`）与 `feedback.md`；`initialize_execution` 构造方案 B 盘前草案与 `ExecutionState`；`on_market_update` 执行 `09:35` 主调仓、延迟成交反馈闭环与严苛盘中风控（全链路满足 SDK 256 项集合上限与 `fresh_instance` 确定性） |
+| `submission/stock_pool.py` | 中证 500 主板合格范围 `E`（`60`/`00` + 剔除 ST，按 1203 规范用 6 位指数代码 `000905` 与月末成分快照截止前查区间取最新截面）、MA60 趋势门槛 + ROE/CFOA 高质量豁免 + ROE 补齐、4 周有限历史重建（**Plan E 扩池 `target_size=75` / `buffer_rank=110`**）、以合格主板为参照分母的 60 日下跌敏感度/波动率三类风险分类、学校 SDK 按月分片取数（含 `open` 供日内反转使用） |
+| `submission/factors.py` | **Plan E 多因子体系（`v12-plane-value-intrarev`）**：在全周期 `low_vol(20%~35%)` 抗跌压舱石基础上，精准补齐盈利估值锚 `ep_ttm`（CSMAR 归母净利 TTM / 实收资本 `A003101000`×昨收）与震荡市日内洗盘反转 `intraday_rev_20`（`UP` 态含 `15% mom_60_skip5`、`FLAT` 态双反转+估值+低波、`DOWN/CRASH` 态守住低波防御）；支持**非对称抗“报喜不报忧”新闻融合**（`combine_with_news`：负向 `1.00`、候选 C `1.00`、普通正向 `0.20` 折扣） |
+| `submission/news.py` | 统一单文件新闻研究：10 交易日短窗口单日流式取数 + 四级大响应降级、45 交易日长窗口重大风险轻扫描、动态时间预算（1203 §2.4 `900s` 沙箱上限 ∩ `07:15` 截止）、Daily Exchange 跨日接力复用、分批 LLM 提取与引文校验、1~3 交易日超额收益市场反馈、三大独立出口（新闻分 `[-1, 1]` 默认权重 **`0.10`** + 非对称缩放 `pos_scale=0.20`、事件候选 `C` 0–5 只、独立风险动作） |
+| `submission/portfolio.py` | **Plan E 组合与风控（`v12-plane-lowfriction`）**：市场四态 + **下行半波动率目标控仓**（`DOWNSIDE_VOL_TARGET`, `VOL_TARGET=22%`, `VOL_FLOOR=42%`, 趋势刹车 `62%`, 暴跌照常降仓、暴涨不再误伤砍仓）+ 60 日过热限仓（`28%→85%`, `42%→70%`）+ 组合回撤保护；**`BUDGET_DEADBAND=5%` 预算死区 + `MIN_REBALANCE_DELTA=2.5%` 老仓微调门槛**（彻底消灭 100 股/200 股空气微调单，交易笔数暴降 59%）；个股止损 `18%`（7 日无状态冷却期）、`UP` 态过热 `20%` 与风格上限 `DEF≤35%/STD≤95%/HIGH≤35%`、双向对称风控（预算收紧/`DOWN`/`CRASH` 立刻清退超标高风险股）；20 日 ADV 流动性护栏、**日频限额平滑调仓**与**第三部分 `evaluate_intraday_decision`**（`09:35` 主调仓、成交后 45 轮严格 `HOLD`、必退风险股开板补卖、1203 全市场 2.6 万行 `1.10 ms` 向量化过滤） |
+| `submission/agent.py` | SDK 三阶段完整入口：`prepare_daily` 输出冻结 `DailyPlan`（含 `adv_20d_json`、`all_news_scores_json`、`prev_closes_json`）与 `feedback.md`；`initialize_execution` 构造 Plan E 盘前草案与 `ExecutionState`；`on_market_update` 执行 `09:35` 主调仓、延迟成交反馈闭环与严苛盘中风控（全链路满足 SDK 256 项集合上限与 `fresh_instance` 确定性） |
 
 ### 待完成联调与交付
-- **本地同源学校数据 20–30 天含新闻 A/B 回放**：对比“纯因子 vs 因子 + 真实新闻 LLM（`0.15`）”，并将实测结果替换进路演海报与项目报告。
-- **平台开放提交后的线上模型验证**：待课程服务器开放 Agent 提交入口后，实测平台绑定模型 `DeepSeek-V4.1-Flash` 与真实跨日接力运行。
+- **A1 纵向正式路演海报**：按 1203 通知规范（`594 × 841 mm` 纵向、顶部居中 Agent 名 ≥ 54 pt、正文 ≥ 28 pt）使用全部真实实测数据制作印刷级矢量 PDF。
+- **平台开放提交后的线上验证（截止 `2027.01.15`）**：登录学生门户（`8443`）改密并绑定邮箱，打包上传 `submission.zip` 验证平台绑定模型 `DeepSeek-V4.1-Flash-1017` 与实盘运行。
 
 ---
 
@@ -57,7 +56,7 @@ cufelq-agent/
 │   └── portfolio.py
 ├── docs/                        # 现行架构、方案、交接与验证文档
 ├── scripts/                     # 取数、口径核验、离线联调与检查工具
-└── tests/                       # 171 项离线单元测试
+└── tests/                       # 156 项离线单元测试
 ```
 
 ---
@@ -67,7 +66,7 @@ cufelq-agent/
 在已安装课程依赖的 `.venv`（Python 3.13 + `arena_sdk 0.2.7` + 研究适配器 `0.0.1`）中运行：
 
 ```bash
-# 1. 运行全量 171 项离线单元测试
+# 1. 运行全量 156 项离线单元测试
 PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m unittest discover -s tests -v
 
 # 2. 运行 SDK 自检（selfcheck）与 46 轮合成盘中检查（daycheck）
@@ -81,15 +80,18 @@ PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m unittest discover -s tests -v
 ```
 
 最新验证状态（2026-12-04）：
-- 策略与三阶段闭环定型：**方案 B（日频限额平滑调仓）** + **第三部分 `09:35` 盘中统一执行**全部落入 `submission/`（2023-02-27 至 2026-12-01 无行业限制纯因子聚宽对照回测：策略收益 `+20.92%`、基准中证 500 `+2.45%`、超额 `+18.02%`、最大回撤 `14.19%`、Beta `0.271`、策略波动率 `0.120` 对比基准 `0.243`）。
-- 离线单元测试：**171 项全部通过（OK）**（含第一部分全链路、第二部分方案 B / 4 项新增风控 / 高预算首日 60% 两日建仓、第三部分 `09:35` 盘中执行 / 成交后 45 轮静默 `HOLD` / 必退股开板补卖 / 缺口与追高急跌拦截 / T+1 防超卖 / 拒单冷却重试与 500 股 46 轮完整 `daycheck` 模拟）。
-- `arena selfcheck` & `arena daycheck`：`reference` 与 `submission` 全部 **PASS**（46 次决策，0 次拒单）。
-- 校园网真实研究库实测（2026-12-01）：
-  - 数据口径：`daily_bars.amount` = 元、`moneyflow_daily` = 万元、`close * adjustment_factor` 4/4 真实除权日零误差吻合、`000905` 覆盖 464 个交易日；
-  - 真实库 `check_classified_pool.py --research`：`RESEARCH_READY`（`E=358` 主板股，分类就绪）；
-  - 真实库 `daycheck`（`data_port=remote.data`）：`prepare_daily` / `plan_roundtrip` / `initialize_execution` 全部 **PASS**（`plan_bytes=161,104`、`feedback_bytes=15,336`、`errors=[]`）；
-  - 本地模型 5 篇真实课程正文语义核对通过（引文 100% 匹配，券商研报与宏观评论正确过滤，调查未认定克制在 `WATCH`）。
-- *(注：合成盘中 `daycheck` 验证的是结构、契约与降级机制，不等同于历史收益回测；线上平台绑定模型待提交通道开放后实测。)*
+- **聚宽 4 年纯因子底盘定型（Plan E 全面胜出，`2023-02-27 ~ 2026-12-03`，基准中证 500 `+4.00%`）**：
+  - **Plan E**：策略总收益 **`+28.68%`**（年化 **`7.13%`**）、超额 **`+23.74%`**、Alpha **`0.041`**、夏普 **`0.208`**、索提诺 **`0.274`**、信息比率 **`0.293`**、最大回撤 **`16.55%`**、Beta **`0.331`**、平仓笔数 **`645 笔`**（相对 Plan B/C `+20.92%/+21.54%`、夏普 `0.118`、1,568 笔交易，收益提升 +33%、夏普几乎翻倍、交易笔数暴降 59%）。
+- **本地同源学校数据 21 天真实大模型新闻 A/B 验证（`2026-11-02 ~ 2026-11-30`，223,412 篇课程新闻，0 失败）**：
+  - 实证揭示 A 股媒体“报喜不报忧”（正向占 80%～95%，普通正向 T+3 胜率仅 38%，而负向避雷 T+3 胜率 **66.9%**、正文确认事件候选 C T+3 超额 **`+2.83%`** 胜率 75%）；
+  - 采用非对称新闻融合（`w=0.10`、`positive_news_scale=0.20`、负向与候选 C `1.00`）后，相对纯因子基线（`+1.06%`，回撤 `1.18%`）提升至 **`+1.76%`（`+0.70%`）**，最大回撤反降至 **`1.14%`**，换手不增（`1.12x` / 49 笔 vs 50 笔）。
+- **离线单元测试**：**156 项全部通过（OK）**（含 Plan E 下行半波动率/估值 `ep_ttm`/日内反转 `intraday_rev_20`、非对称抗公关噪音新闻融合、第二部分日频限额与微调死区、第三部分 `09:35` 盘中执行与 500 股 46 轮完整 `daycheck` 模拟；全市场 5,000 标的 2.6 万行盘中过滤耗时 `1.10 ms`）。
+- **`arena selfcheck` & `arena daycheck`**：`reference` 与 `submission` 全部 **PASS**（46 次决策，0 次拒单）。
+- **校园网真实研究库实测（2026-12-01 ~ 12-04）**：
+  - 数据口径：`daily_bars.amount` = 元、`moneyflow_daily` = 万元、`close * adjustment_factor` 4/4 真实除权日零误差吻合、`000905` 覆盖持续刷新、1203 版日线与复权已扩展至 `2010-01-04`；
+  - 真实库 `daycheck`（`data_port=remote.data`）：`prepare_daily` / `plan_roundtrip` / `initialize_execution` 全部 **PASS**；
+  - 已核对 `student-pack-1203` 全部更新要求。
+- *(注：合成盘中 `daycheck` 验证的是结构、契约与降级机制，不等同于历史收益回测；线上平台绑定模型 `DeepSeek-V4.1-Flash-1017` 待上传提交后实测。)*
 
 ---
 

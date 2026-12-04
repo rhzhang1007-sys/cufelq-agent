@@ -18,6 +18,7 @@ if __package__:
     from .stock_pool import CSI500, POOL, STYLE, PoolDataError, attach_event_candidates, build_classified_pool
     from .factors import (
         FACTOR_VERSION,
+        build_adjusted_open_panel,
         build_adjusted_panels,
         combine_with_news,
         compute_moneyflow_factors,
@@ -48,6 +49,7 @@ else:  # arena selfcheck 直接从 submission 目录加载 agent.py
     from stock_pool import CSI500, POOL, STYLE, PoolDataError, attach_event_candidates, build_classified_pool
     from factors import (
         FACTOR_VERSION,
+        build_adjusted_open_panel,
         build_adjusted_panels,
         combine_with_news,
         compute_moneyflow_factors,
@@ -76,7 +78,11 @@ else:  # arena selfcheck 直接从 submission 目录加载 agent.py
     )
 
 
-NEWS_ADJUSTMENT_WEIGHT = IntegrationPolicy().news_adjustment_cap_z
+NEWS_INTEGRATION_POLICY = IntegrationPolicy()
+NEWS_ADJUSTMENT_WEIGHT = NEWS_INTEGRATION_POLICY.news_adjustment_cap_z
+NEWS_POSITIVE_SCALE = NEWS_INTEGRATION_POLICY.positive_news_scale
+NEWS_CANDIDATE_POSITIVE_SCALE = NEWS_INTEGRATION_POLICY.candidate_positive_scale
+NEWS_NEGATIVE_SCALE = NEWS_INTEGRATION_POLICY.negative_news_scale
 
 
 class StockStyle(ArenaStruct):
@@ -398,6 +404,9 @@ def to_plan(
     planning_note: str = "",
     extra_issues: list[str] | None = None,
     news_weight: float = NEWS_ADJUSTMENT_WEIGHT,
+    positive_news_scale: float = NEWS_POSITIVE_SCALE,
+    candidate_positive_scale: float = NEWS_CANDIDATE_POSITIVE_SCALE,
+    negative_news_scale: float = NEWS_NEGATIVE_SCALE,
 ) -> Plan:
     base, reserve, candidates = (result[k] for k in ("base_pool", "reserve_pool", "event_candidates"))
     scoped = list(dict.fromkeys(base + reserve + candidates))[:250]
@@ -533,8 +542,24 @@ def to_plan(
         raw_scores = factor_result.get("scores") or {}
         all_raw_scores = factor_result.get("all_scores") or {}
         if news_integrated:
-            combined_scoped = combine_with_news(raw_scores, stock_news_map, news_weight=news_weight)
-            combined_all = combine_with_news(all_raw_scores, stock_news_map, news_weight=news_weight)
+            combined_scoped = combine_with_news(
+                raw_scores,
+                stock_news_map,
+                news_weight=news_weight,
+                positive_scale=positive_news_scale,
+                negative_scale=negative_news_scale,
+                candidate_positive_scale=candidate_positive_scale,
+                event_candidates=candidates,
+            )
+            combined_all = combine_with_news(
+                all_raw_scores,
+                stock_news_map,
+                news_weight=news_weight,
+                positive_scale=positive_news_scale,
+                negative_scale=negative_news_scale,
+                candidate_positive_scale=candidate_positive_scale,
+                event_candidates=candidates,
+            )
         else:
             combined_scoped = dict(raw_scores)
             combined_all = dict(all_raw_scores)
@@ -813,19 +838,24 @@ class Agent(ArenaAgent):
         except Exception as exc:
             extra_issues.append(f"NEWS_PIPELINE_FALLBACK:{type(exc).__name__}")
 
-        # 4) 先合并 W+C，再在 eligible 全域算 V11 多因子分位并叠加新闻分排序
+        # 4) 先合并 W+C，再在 eligible 全域算 Plan E 多因子分位（含估值 ep_ttm 与日内反转）并叠加非对称新闻分排序
         research_universe = result["daily_research_universe"]
         recent_days = [d for d in sessions if d <= current_date][-POOL.history_days:]
         close_mat, high_mat, amt_mat = build_adjusted_panels(
             panels.get("bars"), panels.get("adjustments"), eligible, recent_days,
         )
+        open_mat = build_adjusted_open_panel(
+            panels.get("bars"), panels.get("adjustments"), eligible, recent_days,
+        )
+        prev_closes = _extract_raw_prev_closes(panels.get("bars"), eligible)
         flow_ratio, flow_stab = compute_moneyflow_factors(
             panels.get("flows"), amt_mat, eligible,
             flow_days=POOL.flow_days, flow_unit_scale=POOL.flow_unit_scale,
         )
         raw_factors = compute_raw_factors(
             close_mat, amt_mat, eligible,
-            fundamentals=fundamentals, flow_ratio=flow_ratio, flow_stab=flow_stab,
+            fundamentals=fundamentals, open_mat=open_mat, raw_closes=prev_closes,
+            flow_ratio=flow_ratio, flow_stab=flow_stab,
             vol_days=STYLE.vol_days, annual_sessions=STYLE.annual_sessions,
         )
         factor_result = score_universe(
@@ -844,7 +874,6 @@ class Agent(ArenaAgent):
             close_mat, high_mat, eligible, overheat_5d=overheat_5d,
         )
         adv_20d = compute_adv_20d(amt_mat, eligible)
-        prev_closes = _extract_raw_prev_closes(panels.get("bars"), eligible)
 
         return to_plan(
             result,

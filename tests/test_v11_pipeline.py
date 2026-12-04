@@ -46,6 +46,7 @@ from submission.portfolio import (
     apply_index_overheat_cap,
     compute_portfolio_dd_cap,
     compute_stock_risk_controls,
+    continuous_budget,
 )
 from submission.stock_pool import BEIJING, POOL, STYLE, eligible_members, market_metrics
 
@@ -205,9 +206,9 @@ class V11SplitModulesTest(unittest.TestCase):
         res = score_universe(raw, ["600000", "600001"], ["600000", "600001"], regime="FLAT", missing_policy="renormalize")
         self.assertIn("cfoa", res["missing_factors"]["600000"])
         self.assertIn("roe", res["missing_factors"]["600001"])
-        # 600000 四个 2-样本有效因子排第一(0.75)，单样本有效因子 roe 中位秩为 0.50，缺失的 cfoa 不被填 0.5
-        self.assertAlmostEqual(res["scores"]["600000"], (0.90 * 0.75 + 0.05 * 0.50) / 0.95, places=6)
-        # 600001 四个有效因子均排第二(0.25)，缺失的 roe/cfoa 按有效权重归一化，绝不被拉向 0.5
+        # Plan E FLAT 权重：low_vol(0.25)+amt_cv(0.15)+rev_20(0.15)=0.55，roe=0.10，有效权重和=0.65
+        self.assertAlmostEqual(res["scores"]["600000"], (0.55 * 0.75 + 0.10 * 0.50) / 0.65, places=6)
+        # 600001 有效因子均排第二(0.25)，缺失的 roe/cfoa/ep_ttm/intraday_rev_20 按有效权重归一化，绝不被拉向 0.5
         self.assertAlmostEqual(res["scores"]["600001"], 0.25, places=6)
 
     def test_combine_with_news_rejects_legacy_percent_scale(self):
@@ -215,6 +216,23 @@ class V11SplitModulesTest(unittest.TestCase):
         self.assertAlmostEqual(combined["600000"], 0.75)
         with self.assertRaises(ValueError):
             combine_with_news({"600000": 0.60}, {"600000": 50.0})
+
+    def test_combine_with_news_asymmetric_anti_pr_bias(self):
+        # 负向保留 100% 权重、事件候选 C 正向保留 100% 权重、普通正向按 0.20 折扣抑制报喜不报忧噪音
+        scores = {"600001": 0.60, "600002": 0.60, "600003": 0.60}
+        news = {"600001": 0.50, "600002": 0.50, "600003": -0.50}
+        combined = combine_with_news(
+            scores,
+            news,
+            news_weight=0.10,
+            positive_scale=0.20,
+            negative_scale=1.00,
+            candidate_positive_scale=1.00,
+            event_candidates=("600002",),
+        )
+        self.assertAlmostEqual(combined["600001"], 0.60 + 0.10 * 0.20 * 0.50)  # 普通正向折扣
+        self.assertAlmostEqual(combined["600002"], 0.60 + 0.10 * 1.00 * 0.50)  # 候选 C 完整保留
+        self.assertAlmostEqual(combined["600003"], 0.60 - 0.10 * 1.00 * 0.50)  # 负向避雷完整保留
 
     def test_stock_risk_controls_and_dd_and_overheat_caps(self):
         days = list(pd.bdate_range("2026-01-01", periods=25).date)
@@ -234,17 +252,53 @@ class V11SplitModulesTest(unittest.TestCase):
         self.assertEqual(compute_portfolio_dd_cap([]), 1.0)
         self.assertEqual(compute_portfolio_dd_cap([1.0, 0.89]), 0.75)
         self.assertEqual(compute_portfolio_dd_cap([1.0, 0.84]), 0.60)
-        idx = pd.Series([100.0] * 60 + [125.0])
+        idx = pd.Series([100.0] * 60 + [130.0])  # Plan E: >=28% 触发软限仓 85%
         capped, ret60, tag = apply_index_overheat_cap(idx, 0.95)
-        self.assertAlmostEqual(capped, 0.80)
+        self.assertAlmostEqual(capped, 0.85)
         self.assertEqual(tag, "SOFT_OVERHEAT_CAP")
-        idx_hard = pd.Series([100.0] * 60 + [140.0])
+        idx_hard = pd.Series([100.0] * 60 + [145.0])  # Plan E: >=42% 触发硬限仓 70%
         capped2, _, tag2 = apply_index_overheat_cap(idx_hard, 0.95)
-        self.assertAlmostEqual(capped2, 0.65)
+        self.assertAlmostEqual(capped2, 0.70)
         self.assertEqual(tag2, "HARD_OVERHEAT_CAP")
 
+    def test_plan_e_downside_vol_ep_and_intraday_rev_factors(self):
+        # 1) 验证 Plan E 下行半波动率：牛市暴涨不误伤降仓，熊市暴跌第一时间降仓
+        days = list(pd.bdate_range("2026-01-01", periods=75).date)
+        bull_rets = np.array([0.04 if i % 5 == 0 else -0.004 for i in range(74)])
+        bull_px = pd.Series(1000.0 * np.concatenate([[1.0], np.cumprod(1.0 + bull_rets)]), index=days)
+        bear_rets = np.array([-0.03 if i % 4 == 0 else 0.003 for i in range(74)])
+        bear_px = pd.Series(1000.0 * np.concatenate([[1.0], np.cumprod(1.0 + bear_rets)]), index=days)
+        b_bull = continuous_budget(bull_px, days[-1], "UP", pos_mode="DOWNSIDE_VOL_TARGET")
+        b_bear = continuous_budget(bear_px, days[-1], "DOWN", pos_mode="DOWNSIDE_VOL_TARGET")
+        self.assertGreater(b_bull, 0.90)
+        self.assertLess(b_bear, 0.70)
+
+        # 2) 验证 Plan E 新增 ep_ttm 与 intraday_rev_20 计算方向正确
+        cmat = pd.DataFrame({
+            "600001": np.full(70, 10.0),
+            "600002": np.full(70, 10.0),
+        }, index=days[:70])
+        omat = pd.DataFrame({
+            "600001": np.full(70, 10.2),  # 每天日内收阴 (close<open) -> intraday_rev_20 为正（洗盘反转加分）
+            "600002": np.full(70, 9.8),   # 每天日内拉高 (close>open) -> intraday_rev_20 为负
+        }, index=days[:70])
+        amat = pd.DataFrame({"600001": np.full(70, 5e7), "600002": np.full(70, 5e7)}, index=days[:70])
+        fdf = pd.DataFrame({
+            "roe_clean": [12.0, 12.0],
+            "cfoa": [0.06, 0.06],
+            "net_profit_ttm": [2e8, -5e7],
+            "paid_in_capital": [2e8, 2e8],
+        }, index=["600001", "600002"])
+        raw = compute_raw_factors(
+            cmat, amat, ["600001", "600002"],
+            fundamentals=fdf, open_mat=omat, raw_closes={"600001": 10.0, "600002": 10.0},
+        )
+        self.assertGreater(raw["intraday_rev_20"]["600001"], raw["intraday_rev_20"]["600002"])
+        self.assertAlmostEqual(raw["ep_ttm"]["600001"], 0.10, places=6)
+        self.assertAlmostEqual(raw["ep_ttm"]["600002"], -0.05, places=6)
+
     def test_dynamic_time_budget_and_four_tier_news_degradation(self):
-        # 1) 沙箱 900s 与 07:15 截止双重约束
+        # 1) 沙箱 900s（1203 手册 §2.4 硬上限）与 07:15 截止双重约束
         rem_early = compute_remaining_planning_seconds(
             100.0, run_time=datetime(2026, 11, 20, 1, 0, tzinfo=BEIJING),
             trading_date=date(2026, 11, 20), clock=lambda: 150.0,
@@ -487,7 +541,7 @@ class V11SplitModulesTest(unittest.TestCase):
                 sys.path.remove(sub_dir)
         self.assertEqual(plan1.eligible_count, 500)
         self.assertEqual(len(get_eligible(plan1)), 500)
-        self.assertEqual(len(plan1.base_pool), 50)
+        self.assertEqual(len(plan1.base_pool), 75)
         self.assertEqual(len(plan1.ranked_symbols), len(plan1.daily_research_universe))
         self.assertIn(plan1.market_regime, ("UP", "FLAT", "DOWN", "CRASH"))
         self.assertGreater(plan1.effective_budget, 0.0)

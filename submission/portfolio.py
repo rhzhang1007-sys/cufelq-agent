@@ -16,7 +16,7 @@ import pandas as pd
 # 一、A12 组合与风控参数（研究试验值，单一来源）
 # ======================================================================
 
-PORTFOLIO_VERSION = "v11-planb-daily-capped"
+PORTFOLIO_VERSION = "v12-plane-lowfriction"
 
 ENABLE_DOWN_65 = True
 ENABLE_UP_ATTACK = True
@@ -24,13 +24,13 @@ UP_TREND_MOVE = 0.02
 UP_HOLD_MEMORY = True
 
 ENABLE_CONTINUOUS_BUDGET = True
-POS_MODE = "VOL_TARGET"  # "VOL_TARGET" | "DEV_LINEAR" | "FIXED"
-VOL_TARGET = 0.18
+POS_MODE = "DOWNSIDE_VOL_TARGET"  # "DOWNSIDE_VOL_TARGET" | "VOL_TARGET" | "DEV_LINEAR" | "FIXED"
+VOL_TARGET = 0.22                 # Plan E：匹配中证 500 正常年化波动 24%，消除正常市 25% 现金闲置
 VOL_LOOKBACK = 60
 VOL_MIN_VOL = 0.10
-VOL_FLOOR = 0.40
+VOL_FLOOR = 0.42
 VOL_TREND_BRAKE_DEV = 0.97
-VOL_TREND_BRAKE_CAP = 0.60
+VOL_TREND_BRAKE_CAP = 0.62
 FIXED_POS = 0.95
 ANNUAL_SESSIONS = 252
 
@@ -38,13 +38,15 @@ CONT_POS_BASE = 0.85
 CONT_POS_SLOPE = 2.50
 CONT_POS_MIN = 0.35
 CONT_POS_MAX = 0.98
-BUDGET_TIGHTEN_GAP = 0.03
+BUDGET_DEADBAND = 0.05            # Plan E：预算波动 <5%（非 CRASH/DD 收紧）沿用昨日预算，消除微调摩擦
+MIN_REBALANCE_DELTA = 0.025       # Plan E：老仓非清仓/非新开仓时变动 <2.5% 跳过微调，消灭 100股/200股垃圾单
+BUDGET_TIGHTEN_GAP = 0.05
 
 ENABLE_INDEX_OVERHEAT_CAP = True
-INDEX_OVERHEAT_60D = 0.20
-INDEX_OVERHEAT_CAP = 0.80
-INDEX_OVERHEAT_60D_HARD = 0.35
-INDEX_OVERHEAT_CAP_HARD = 0.65
+INDEX_OVERHEAT_60D = 0.28         # Plan E：20%/35% -> 28%/42%
+INDEX_OVERHEAT_CAP = 0.85
+INDEX_OVERHEAT_60D_HARD = 0.42
+INDEX_OVERHEAT_CAP_HARD = 0.70
 
 ENABLE_PORTFOLIO_DD_GUARD = True
 DD_PEAK_WINDOW = 120
@@ -68,12 +70,12 @@ ATTACK_OVERHEAT_5D = 0.25
 ATTACK_CATEGORY_CAP = {"DEFENSIVE": 0.95, "STANDARD": 0.95, "HIGH_RISK": 0.75}
 
 DOWN_BUDGET = 0.65 if ENABLE_DOWN_65 else 0.55
-MARKET_BUDGET = {"UP": 0.95, "FLAT": 0.85, "DOWN": DOWN_BUDGET, "CRASH": 0.30}
-UP_ATTACK_CAP = {"DEFENSIVE": 0.50, "STANDARD": 0.95, "HIGH_RISK": 0.50}
+MARKET_BUDGET = {"UP": 0.95, "FLAT": 0.88, "DOWN": DOWN_BUDGET, "CRASH": 0.30}
+UP_ATTACK_CAP = {"DEFENSIVE": 0.35, "STANDARD": 0.95, "HIGH_RISK": 0.35}
 
 CATEGORY_CAP = {
-    "UP": UP_ATTACK_CAP if ENABLE_UP_ATTACK else {"DEFENSIVE": 0.50, "STANDARD": 0.95, "HIGH_RISK": 0.50},
-    "FLAT": {"DEFENSIVE": 0.60, "STANDARD": 0.85, "HIGH_RISK": 0.30},
+    "UP": UP_ATTACK_CAP if ENABLE_UP_ATTACK else {"DEFENSIVE": 0.35, "STANDARD": 0.95, "HIGH_RISK": 0.35},
+    "FLAT": {"DEFENSIVE": 0.55, "STANDARD": 0.88, "HIGH_RISK": 0.30},
     "DOWN": {"DEFENSIVE": DOWN_BUDGET, "STANDARD": DOWN_BUDGET, "HIGH_RISK": 0.20 if ENABLE_DOWN_65 else 0.15},
     "CRASH": {"DEFENSIVE": 0.30, "STANDARD": 0.30, "HIGH_RISK": 0.05},
 }
@@ -93,9 +95,10 @@ SHOCK_DAYS = 5
 SHOCK_LOSS = 0.08
 EXTREME_SHOCK_LOSS = 0.10
 
-STOCK_DD_CUT = 0.15
-STOCK_STOP_COOLDOWN_DAYS = 7  # 止损后冷却 7 个交易日，防止反转因子 rev_20 立即买回（Whipsaw）
+STOCK_DD_CUT = 0.18               # Plan E：15% -> 18%，减少震荡市正常回调洗盘止损
+STOCK_STOP_COOLDOWN_DAYS = 7      # 止损后冷却 7 个交易日，防止反转因子 rev_20 立即买回（Whipsaw）
 STOCK_OVERHEAT_5D = 0.15
+UP_STOCK_OVERHEAT_5D = 0.20       # Plan E：UP 态单股 5 日过热禁买放宽至 20%
 
 
 # ======================================================================
@@ -115,7 +118,7 @@ def build_exec_params(
         "stock_cap": STOCK_CAP,
         "industry_cap": INDUSTRY_CAP,
         "category_cap": dict(CATEGORY_CAP.get(key, CATEGORY_CAP["FLAT"])),
-        "overheat": STOCK_OVERHEAT_5D,
+        "overheat": UP_STOCK_OVERHEAT_5D if key == "UP" else STOCK_OVERHEAT_5D,
         "keep_rank": KEEP_RANK,
         "drift_band": DRIFT_BAND,
     }
@@ -206,11 +209,18 @@ def continuous_budget(
     ma60 = float(before.tail(LONG_MA).mean())
     if not (math.isfinite(close_now) and math.isfinite(ma60) and ma60 > 0):
         return None
-    if pos_mode == "VOL_TARGET":
+    if pos_mode in ("DOWNSIDE_VOL_TARGET", "VOL_TARGET"):
         ret = before.astype(float).pct_change().dropna().tail(VOL_LOOKBACK)
         if len(ret) < 20:
             return None
-        vol_ann = float(ret.std(ddof=1)) * math.sqrt(ANNUAL_SESSIONS)
+        if pos_mode == "DOWNSIDE_VOL_TARGET":
+            # Plan E 下行半波动率：仅惩罚负收益日波动，乘 sqrt(2) 与双边波动率保持同量纲；
+            # 暴跌照常第一时间降仓，牛市暴涨不再误伤砍仓。
+            neg = ret.clip(upper=0.0)
+            down_semi_var = float((neg * neg).mean())
+            vol_ann = math.sqrt(2.0 * max(0.0, down_semi_var)) * math.sqrt(ANNUAL_SESSIONS)
+        else:
+            vol_ann = float(ret.std(ddof=1)) * math.sqrt(ANNUAL_SESSIONS)
         if not math.isfinite(vol_ann):
             return None
         vol_ann = max(vol_ann, VOL_MIN_VOL)
@@ -347,6 +357,14 @@ def resolve_market_state(
         else:
             rb = MARKET_BUDGET.get(r_eff, 0.0)
         capped_b, ret60, tag = apply_index_overheat_cap(sub, rb)
+        # Plan E 预算死区：同状态非 CRASH 且预算抖动 <5% 时沿用昨日预算，杜绝每日 0.2% 抖动触发 100 股垃圾单
+        if (
+            cur_budget is not None
+            and r_eff != "CRASH"
+            and r_eff == regime
+            and abs(capped_b - cur_budget) < BUDGET_DEADBAND
+        ):
+            capped_b = cur_budget
         prev_regime = regime
         regime = r_eff
         prev_budget = cur_budget
@@ -699,7 +717,7 @@ def build_targets(
 # 五、方案 B（日频限额平滑调仓）与开盘前初始化（initialize_execution）纯函数
 # ======================================================================
 
-UNDER_INVESTED_GAP = 0.05
+UNDER_INVESTED_GAP = 0.06  # Plan E：欠配 >6% 时回补不受每日 2 只新进上限约束
 DAILY_MAX_NEW_ENTRIES = 2                   # 正常持仓日每日最多新进 2 只新股
 DAILY_MIN_SCORE_MARGIN = 0.05               # 普通换股：新股综合分须高出被换老股 >= 0.05（负面新闻老仓免除此门槛）
 INITIAL_BUILD_CURRENT_MAX = 0.10            # 开盘总仓位 < 10% 视为空仓/首日启动建仓
@@ -1175,6 +1193,15 @@ def build_daily_capped_targets(
                 approved_new.append(cand)
                 approved_disc_exits.append(disc_queue.pop(0))
 
+    # Plan E 双向对称风控：预算收紧或进入 DOWN/CRASH 且高风险股超标时，立即放行高风险老仓清退
+    cur_high_weight = sum(w for s, w in current.items() if styles.get(s) == "HIGH_RISK")
+    high_cap_now = float((cfg.get("category_cap") or {}).get("HIGH_RISK", 0.30))
+    if tightened or (regime in ("DOWN", "CRASH") and cur_high_weight > high_cap_now + 0.03):
+        for s in list(disc_queue):
+            if styles.get(s) == "HIGH_RISK" or tightened:
+                approved_disc_exits.append(s)
+                disc_queue.remove(s)
+
     force_keep = [s for s in discretionary_exits if s not in approved_disc_exits]
     restricted_can_buy = (set(current.keys()) | set(approved_new)) & set(can_buy)
     targets, reasons = build_targets(
@@ -1575,6 +1602,26 @@ def build_premarket_plan(
     ))[:200]
     draft_reasons_trimmed = {s: draft_reasons[s] for s in relevant_syms if s in draft_reasons}
 
+    # Plan E 堵漏：对非清仓/非新开仓的老仓，若变动 < MIN_REBALANCE_DELTA (2.5%) 且不触碰风控/上限，
+    # 保持原权重避免 100 股/200 股垃圾微调磨损（仅正常日 DAILY_CAPPED 生效，不影响 RISK_ONLY/急跌减仓）
+    if mode == "DAILY_CAPPED" and not effective_tightened:
+        snapped: dict[str, float] = {}
+        for s, tgt_w in draft_target_weights.items():
+            cur_w = current_weights.get(s, 0.0)
+            cap_s = min(stock_cap, merged_risk_caps.get(s, stock_cap))
+            if (
+                cur_w > 1e-6
+                and tgt_w > 1e-6
+                and abs(tgt_w - cur_w) < MIN_REBALANCE_DELTA
+                and cur_w <= cap_s + 1e-6
+                and s not in merged_exits
+            ):
+                snapped[s] = round(cur_w, 6)
+            else:
+                snapped[s] = tgt_w
+        if sum(snapped.values()) <= eff_budget + 0.015:
+            draft_target_weights = snapped
+
     all_delta_syms = set(current_weights) | set(draft_target_weights)
     has_actionable_delta = mode != "HOLD_ONLY" and any(
         abs(draft_target_weights.get(s, 0.0) - current_weights.get(s, 0.0)) > 1e-4
@@ -1722,25 +1769,39 @@ def _safe_min_sell_weight(
     return min(pos_weight, max(safe_w, pos_weight * (locked_qty / pos_quantity)))
 
 
-def _extract_latest_closes(update) -> dict[str, float]:
-    """提取本批最后一分钟（last_sequence）的有效收盘价，缺口标的自然缺席。"""
+def _extract_latest_closes(update, *, symbols: set[str] | None = None) -> dict[str, float]:
+    """提取本批最后一分钟（last_sequence）关注标的的有效收盘价，缺口标的自然缺席。
+
+    按 1203 新版指南 §5.1 建议：全市场批次可达数千标的、数万行，优先用 DataFrame 向量化
+    筛选 (last_sequence & 关注集合=持仓∪草案目标∪必退股)，避免逐行遍历全市场数万条 bar。
+    """
     latest: dict[str, float] = {}
     last_seq = getattr(update, "last_sequence", None)
+    if symbols is not None and not symbols:
+        return latest
+
+    bars = getattr(update, "bars", None)
+    if isinstance(bars, pd.DataFrame) and not bars.empty and {"sequence", "symbol", "close"}.issubset(bars.columns):
+        mask = bars["sequence"] == last_seq
+        if symbols is not None:
+            mask = mask & bars["symbol"].isin(symbols)
+        sub = bars.loc[mask, ["symbol", "close"]]
+        for sym, raw_close in zip(sub["symbol"].tolist(), sub["close"].tolist()):
+            close = _as_finite_float(raw_close)
+            if isinstance(sym, str) and close is not None and close > 0.0:
+                latest[sym] = close
+        return latest
+
     iter_bars = getattr(update, "iter_bars", None)
     if callable(iter_bars):
         for bar in iter_bars():
             seq = getattr(bar, "sequence", None)
+            if seq != last_seq:
+                continue
             sym = getattr(bar, "symbol", None)
+            if symbols is not None and sym not in symbols:
+                continue
             close = _as_finite_float(getattr(bar, "close", None))
-            if seq == last_seq and isinstance(sym, str) and close is not None and close > 0.0:
-                latest[sym] = close
-        return latest
-    bars = getattr(update, "bars", None)
-    if isinstance(bars, pd.DataFrame) and not bars.empty and {"sequence", "symbol", "close"}.issubset(bars.columns):
-        sub = bars[bars["sequence"] == last_seq]
-        for _, row in sub.iterrows():
-            sym = row["symbol"]
-            close = _as_finite_float(row["close"])
             if isinstance(sym, str) and close is not None and close > 0.0:
                 latest[sym] = close
     return latest
@@ -1878,7 +1939,13 @@ def evaluate_intraday_decision(
     3. 若主调仓因缺口或平台拒单尚未成交，经过冷却期并修正参数后允许有限次重试（全天最多提交 3 次，14:45 后止步）；
     4. 严格守住 SDK 完整目标组合、T+1、整手、方向许可、追高拦截(+6%)、黑天鹅止买(-3%/-6%) 与 1% 现金安全垫。
     """
-    latest_closes = _extract_latest_closes(update)
+    # 仅筛选关注集合（已有持仓 ∪ 盘前草案目标 ∪ 必退股），对齐 1203 全市场数万行防超时要求
+    relevant_symbols = (
+        set((getattr(account, "positions", None) or {}).keys())
+        | set((draft_target_weights or {}).keys())
+        | set(effective_exits or ())
+    )
+    latest_closes = _extract_latest_closes(update, symbols=relevant_symbols)
     data_gaps = getattr(update, "data_gaps", None) or {}
     bar_absences = getattr(update, "bar_absences", None) or {}
     statuses = getattr(update, "instrument_statuses", None) or {}

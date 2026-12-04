@@ -23,8 +23,8 @@ from arena_sdk.errors import DataClientError
 
 @dataclass(frozen=True)
 class PoolConfig:
-    target_size: int = 50
-    buffer_rank: int = 100
+    target_size: int = 75
+    buffer_rank: int = 110
     reserve_size: int = 60
     # 无昨日State输入：每次从最近4次周更重建。首周为种子，非无限期缓存。
     replay_weeks: int = 4
@@ -721,14 +721,16 @@ def build_classified_pool(client, trading_date, data_cutoff, *, pool=POOL, style
     if fundamentals is None and callable(fundamentals_loader):
         fundamentals = fundamentals_loader(all_members)
     securities = reader.static(SECURITIES, ("symbol", "name", "listing_start_date", "listing_end_date"), all_members)
-    bar_fields = ("symbol", "trading_date", "high", "close", "amount") if include_high else (
-        "symbol", "trading_date", "close", "amount")
-    try:
-        bars = reader.dated(BARS, bar_fields, start, current, all_members)
-    except (KeyError, PoolDataError):
-        if not include_high:
-            raise
-        reader.issues.append("DAILY_BARS_HIGH_UNAVAILABLE_FALLBACK_CLOSE")
+    if include_high:
+        try:
+            bars = reader.dated(BARS, ("symbol", "trading_date", "open", "high", "close", "amount"), start, current, all_members)
+        except (KeyError, PoolDataError):
+            try:
+                bars = reader.dated(BARS, ("symbol", "trading_date", "high", "close", "amount"), start, current, all_members)
+            except (KeyError, PoolDataError):
+                reader.issues.append("DAILY_BARS_HIGH_UNAVAILABLE_FALLBACK_CLOSE")
+                bars = reader.dated(BARS, ("symbol", "trading_date", "close", "amount"), start, current, all_members)
+    else:
         bars = reader.dated(BARS, ("symbol", "trading_date", "close", "amount"), start, current, all_members)
     factors = reader.dated(ADJUSTMENTS, ("symbol", "trading_date", "adjustment_factor"), start, current, all_members)
     flows = reader.dated(FLOW, ("symbol", "trading_date", "net_mf_amount"), start, current, all_members)

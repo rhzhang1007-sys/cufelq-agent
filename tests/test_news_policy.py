@@ -232,10 +232,10 @@ class IntegrationAndFeedbackTest(unittest.TestCase):
             weighted_factor_score({'IND_momentum': 1.0})
 
     def test_news_scale_is_bounded_in_factor_zscore_units(self):
-        result = rank_with_news({'600001': .5, '600002': .6}, [{'symbol':'600001','news_score':1}],
+        result = rank_with_news({'600001': .5, '600002': .52}, [{'symbol':'600001','news_score':1}],
                                 ['600001','600002'], [])
-        self.assertAlmostEqual(result['ranked_all'][0]['combined_score'], .65)
-        self.assertAlmostEqual(result['ranked_all'][0]['news_adjustment_z'], .15)
+        self.assertAlmostEqual(result['ranked_all'][0]['combined_score'], .55)
+        self.assertAlmostEqual(result['ranked_all'][0]['news_adjustment_z'], .05)
 
     def test_legacy_percent_news_score_is_rejected_instead_of_silently_mixed(self):
         with self.assertRaisesRegex(ValueError,'EXPECT_MINUS1_TO_PLUS1'):
@@ -245,7 +245,7 @@ class IntegrationAndFeedbackTest(unittest.TestCase):
         for prior_score in [-100,-33.3333333333,0,4.1247895569,100]:
             normalized=prior_score/100
             result=rank_with_news({'600001':.5},[{'symbol':'600001','news_score':normalized}],['600001'],[])
-            self.assertAlmostEqual(result['ranked_all'][0]['combined_score'],.5+.15*prior_score/100)
+            self.assertAlmostEqual(result['ranked_all'][0]['combined_score'],.5+.05*prior_score/100)
 
     def test_candidate_is_scored_before_final_top_k(self):
         extraction = {'events': [sudden_event()], 'method': 'fixture'}
@@ -277,8 +277,53 @@ class IntegrationAndFeedbackTest(unittest.TestCase):
         self.assertIn('一般金融知识', prompt)
         self.assertIn('未来价格', prompt)
         manifest = parameter_manifest()
-        self.assertEqual(manifest['integration']['news_adjustment_cap_z'], .15)
+        self.assertEqual(manifest['integration']['news_adjustment_cap_z'], .05)
+        self.assertEqual(manifest['integration']['positive_news_scale'], .20)
         self.assertEqual(manifest['candidates']['max_additions'], 5)
+
+    def test_mild_earnings_not_overpenalized_and_llm_active_isolates_rule_noise(self):
+        from submission.news import evaluate_news_events
+        # 1) 个位数微降（<15%）在规则基线下归 0 级，LLM 下不升级为 2 级重罚；大幅下滑（36.96%）保留 2 级
+        mild_rule = {
+            'document_id': 'm1', 'symbol': '600398', 'event_type': 'earnings',
+            'stage': 'disclosed', 'direction': -1, 'materiality': 'unknown',
+            'asset_scope': 'company',
+            'evidence_quote': '海澜之家：前三季度净利润同比下降7.24%',
+            'analysis_method': 'rule_title_baseline', 'published_date': '2026-10-30',
+        }
+        mild_llm = dict(mild_rule, analysis_method='llm_json')
+        severe_llm = dict(mild_llm, evidence_quote='白云机场：前三季度净利润同比减少36.96%')
+        self.assertEqual(importance(mild_rule), 0)
+        self.assertEqual(importance(mild_llm), 1)
+        self.assertEqual(importance(severe_llm), 2)
+
+        # 2) LLM 活跃时，未进 LLM 批次的非风控规则基线事件不得污染 stock_news
+        extraction = {
+            'model_calls': 1,
+            'batches': [{'method': 'llm_json', 'documents': ['d_llm']}],
+            'events': [
+                {
+                    'document_id': 'd_llm', 'symbol': '600001', 'event_type': 'earnings',
+                    'stage': 'disclosed', 'direction': -1, 'materiality': 'medium',
+                    'asset_scope': 'company',
+                    'evidence_quote': '净利润同比下降35%', 'analysis_method': 'llm_json',
+                    'published_date': '2026-11-10', 'risk_hint': False,
+                },
+                {
+                    'document_id': 'd_rule', 'symbol': '600398', 'event_type': 'earnings',
+                    'stage': 'disclosed', 'direction': -1, 'materiality': 'unknown',
+                    'asset_scope': 'company',
+                    'evidence_quote': '净利润同比下降20%', 'analysis_method': 'rule_title_baseline',
+                    'published_date': '2026-11-10', 'risk_hint': False,
+                },
+            ],
+        }
+        res = evaluate_news_events(
+            extraction, '2026-11-11', CALENDAR, {}, {}, ['600001', '600398'], ['600001', '600398'],
+        )
+        scored_syms = {r['symbol'] for r in res['stock_news']}
+        self.assertIn('600001', scored_syms)
+        self.assertNotIn('600398', scored_syms)
 
 
 if __name__ == '__main__':

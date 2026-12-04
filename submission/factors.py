@@ -32,7 +32,7 @@ BEIJING = timezone(timedelta(hours=8))
 # 一、A12 V11 因子参数（单一来源）
 # ======================================================================
 
-FACTOR_VERSION = "v11-ic-reconstructed"
+FACTOR_VERSION = "v12-plane-value-intrarev"
 
 IND_WEIGHT = 1.00
 IND_WEIGHT_LIQ = 0.20
@@ -40,46 +40,52 @@ IND_MIN_MEMBERS = 4
 
 ENABLE_UP_ATTACK = True
 LIQ_STYLE_FACTORS = frozenset({"low_vol", "amt_cv", "rel_amt"})
-ACTIVE_FACTORS = ("low_vol", "amt_cv", "rev_20", "rel_amt", "roe", "cfoa")
+ACTIVE_FACTORS = (
+    "low_vol", "amt_cv", "rev_20", "rel_amt",
+    "roe", "cfoa", "ep_ttm", "intraday_rev_20", "mom_60_skip5",
+)
 
+# Plan E（聚宽 4 年实测 +28.68% / 超额 +23.74% / 夏普 0.208 / 645 笔低摩擦）四态因子权重：
+# 全周期保持 low_vol(20%~35%) 抗跌压舱石，补齐盈利估值 ep_ttm 与震荡市日内洗盘反转 intraday_rev_20。
 UP_ATTACK_WEIGHTS: dict[str, float] = {
-    "mom_60_skip5": 0.00,
-    "rev_20": 0.20,
-    "low_vol": 0.30,
-    "roe": 0.05,
-    "cfoa": 0.05,
+    "mom_60_skip5": 0.15,
+    "intraday_rev_20": 0.15,
+    "rev_20": 0.00,
+    "low_vol": 0.20,
+    "amt_cv": 0.15,
+    "rel_amt": 0.00,
+    "ep_ttm": 0.15,
+    "roe": 0.10,
+    "cfoa": 0.10,
     "growth": 0.00,
     "low_lev": 0.00,
     "flow": 0.00,
     "flow_stab": 0.00,
-    "amt_cv": 0.25,
-    "rel_amt": 0.15,
 }
 
 REGIME_FACTOR_WEIGHTS: dict[str, dict[str, float]] = {
-    "UP": {
-        "mom_60_skip5": 0.00, "rev_20": 0.20, "low_vol": 0.30,
-        "roe": 0.05, "cfoa": 0.05, "growth": 0.00, "low_lev": 0.00,
-        "flow": 0.00, "flow_stab": 0.00, "amt_cv": 0.25, "rel_amt": 0.15,
-    },
+    "UP": dict(UP_ATTACK_WEIGHTS),
     "FLAT": {
-        "mom_60_skip5": 0.00, "rev_20": 0.20, "low_vol": 0.30,
-        "roe": 0.05, "cfoa": 0.05, "growth": 0.00, "low_lev": 0.00,
-        "flow": 0.00, "flow_stab": 0.00, "amt_cv": 0.25, "rel_amt": 0.15,
+        "mom_60_skip5": 0.00, "intraday_rev_20": 0.15, "rev_20": 0.15,
+        "low_vol": 0.25, "amt_cv": 0.15, "rel_amt": 0.00,
+        "ep_ttm": 0.15, "roe": 0.10, "cfoa": 0.05,
+        "growth": 0.00, "low_lev": 0.00, "flow": 0.00, "flow_stab": 0.00,
     },
     "DOWN": {
-        "mom_60_skip5": 0.00, "rev_20": 0.25, "low_vol": 0.30,
-        "roe": 0.05, "cfoa": 0.05, "growth": 0.00, "low_lev": 0.00,
-        "flow": 0.00, "flow_stab": 0.00, "amt_cv": 0.15, "rel_amt": 0.20,
+        "mom_60_skip5": 0.00, "intraday_rev_20": 0.00, "rev_20": 0.20,
+        "low_vol": 0.30, "amt_cv": 0.15, "rel_amt": 0.15,
+        "ep_ttm": 0.10, "roe": 0.05, "cfoa": 0.05,
+        "growth": 0.00, "low_lev": 0.00, "flow": 0.00, "flow_stab": 0.00,
     },
     "CRASH": {
-        "mom_60_skip5": 0.00, "rev_20": 0.15, "low_vol": 0.40,
-        "roe": 0.05, "cfoa": 0.05, "growth": 0.00, "low_lev": 0.00,
-        "flow": 0.00, "flow_stab": 0.00, "amt_cv": 0.20, "rel_amt": 0.15,
+        "mom_60_skip5": 0.00, "intraday_rev_20": 0.00, "rev_20": 0.15,
+        "low_vol": 0.35, "amt_cv": 0.15, "rel_amt": 0.15,
+        "ep_ttm": 0.10, "roe": 0.05, "cfoa": 0.05,
+        "growth": 0.00, "low_lev": 0.00, "flow": 0.00, "flow_stab": 0.00,
     },
 }
 
-# 课程平台 CSMAR 财报资源及已核对字段
+# 课程平台 CSMAR 财报资源及已核对字段（1203 数据字典已核验 A003101000 为实收资本/总股本）
 BALANCE_RESOURCE = "fundamental.csmar.balance_sheet"
 INCOME_RESOURCE = "fundamental.csmar.income_statement"
 CASHFLOW_RESOURCE = "fundamental.csmar.cash_flow"
@@ -90,6 +96,7 @@ BALANCE_FIELDS = (
     "A002000000",  # 负债合计
     "A003000000",  # 所有者权益合计
     "A003100000",  # 归属于母公司所有者权益合计
+    "A003101000",  # 实收资本（或股本，用于按 raw_close 估算总市值及 EP_TTM）
 )
 INCOME_FIELDS = (
     "Stkcd", "Accper", "Typrep", "DeclareDate", "IfCorrect",
@@ -223,6 +230,39 @@ def build_adjusted_panels(
     high_mat = (high_raw * adj_aligned).where(np.isfinite(high_raw) & (high_raw > 0) & valid_adj)
     high_mat = high_mat.fillna(close_mat)
     return close_mat, high_mat, amt_mat
+
+
+def build_adjusted_open_panel(
+    bars: pd.DataFrame | None,
+    adjustments: pd.DataFrame | None,
+    members: list[str] | tuple[str, ...],
+    days: list[date],
+) -> pd.DataFrame:
+    """按与 build_adjusted_panels 相同因果复权口径构造 open_mat（供日内反转 intraday_rev_20 使用）。"""
+    members_list = list(members)
+    if bars is None or bars.empty or not members_list or not days or "open" not in bars.columns:
+        return pd.DataFrame(index=days, columns=members_list, dtype=float)
+    b = bars.copy()
+    b["trading_date"] = pd.to_datetime(b["trading_date"]).dt.date
+    b = b[b["trading_date"] <= days[-1]].drop_duplicates(subset=["symbol", "trading_date"])
+    open_raw = b.pivot(index="trading_date", columns="symbol", values="open")
+    open_raw = open_raw.apply(pd.to_numeric, errors="coerce").reindex(index=days, columns=members_list)
+    if adjustments is not None and not adjustments.empty:
+        adj = adjustments.copy()
+        adj["trading_date"] = pd.to_datetime(adj["trading_date"]).dt.date
+        adj = adj[adj["trading_date"] <= days[-1]].drop_duplicates(subset=["symbol", "trading_date"])
+        adj_p = adj.pivot(index="trading_date", columns="symbol", values="adjustment_factor")
+        adj_p = adj_p.apply(pd.to_numeric, errors="coerce").reindex(columns=members_list)
+        present = adj.assign(_p=True).pivot(index="trading_date", columns="symbol", values="_p")
+        present = present.reindex(index=adj_p.index, columns=members_list).eq(True)
+        invalid = present & ((adj_p <= 0) | ~np.isfinite(adj_p))
+        adj_p = adj_p.mask(invalid, 0.0)
+        union_days = sorted(set(days) | set(adj_p.index))
+        adj_aligned = adj_p.reindex(union_days).ffill().reindex(days)
+    else:
+        adj_aligned = pd.DataFrame(1.0, index=days, columns=members_list)
+    valid_adj = np.isfinite(adj_aligned) & (adj_aligned > 0)
+    return (open_raw * adj_aligned).where(np.isfinite(open_raw) & (open_raw > 0) & valid_adj)
 
 
 def compute_moneyflow_factors(
@@ -379,7 +419,7 @@ def build_csmar_fundamentals(
     eligible_set = set(eligible_list)
 
     bal_rec, bal_err = _index_csmar_reports(
-        balance_df, eligible_set, as_of_bj, ("A001000000", "A002000000", "A003100000"), obs_bj,
+        balance_df, eligible_set, as_of_bj, ("A001000000", "A002000000", "A003100000", "A003101000"), obs_bj,
     )
     inc_rec, inc_err = _index_csmar_reports(
         income_df, eligible_set, as_of_bj, ("B001100000", "B002000101"), obs_bj,
@@ -397,6 +437,8 @@ def build_csmar_fundamentals(
         cfoa_val = np.nan
         low_lev_val = np.nan
         growth_val = np.nan
+        np_ttm_val = np.nan
+        paid_in_cap_val = np.nan
 
         if not has_conflict:
             bal_periods = bal_rec.get(s, {})
@@ -412,6 +454,9 @@ def build_csmar_fundamentals(
                 eq_parent = number(brow.get("A003100000"))
                 if eq_parent is None:
                     eq_parent = number(brow.get("A003000000"))
+                pic = number(brow.get("A003101000"))
+                if pic is not None and pic > 0:
+                    paid_in_cap_val = float(pic)
                 if ta is not None and ta > 0 and tl is not None:
                     low_lev_val = -float(np.clip(tl / ta, 0.0, 1.20))
 
@@ -419,6 +464,8 @@ def build_csmar_fundamentals(
                 ip = max(inc_periods)
                 np_ttm = _ttm_value(inc_periods, ip, "B002000101")
                 rev_ttm = _ttm_value(inc_periods, ip, "B001100000")
+                if np_ttm is not None:
+                    np_ttm_val = float(np_ttm)
                 if np_ttm is not None and eq_parent is not None and eq_parent > 0:
                     # 乘 100 对齐聚宽 indicator.roe 百分数口径（如 15.0 表示 15%）
                     roe_val = float(np.clip((np_ttm / eq_parent) * 100.0, -50.0, 60.0))
@@ -448,12 +495,14 @@ def build_csmar_fundamentals(
             "cfoa": cfoa_val,
             "low_lev": low_lev_val,
             "growth": growth_val,
+            "net_profit_ttm": np_ttm_val,
+            "paid_in_capital": paid_in_cap_val,
         })
         if errs:
             issues[s] = errs
 
     fdf = pd.DataFrame(rows).set_index("symbol") if rows else pd.DataFrame(
-        columns=["roe_clean", "cfoa", "low_lev", "growth"]
+        columns=["roe_clean", "cfoa", "low_lev", "growth", "net_profit_ttm", "paid_in_capital"]
     )
     return fdf, issues
 
@@ -530,18 +579,23 @@ def compute_raw_factors(
     eligible: list[str] | tuple[str, ...],
     *,
     fundamentals: pd.DataFrame | None = None,
+    open_mat: pd.DataFrame | None = None,
+    raw_closes: dict[str, float] | None = None,
     flow_ratio: dict[str, float] | None = None,
     flow_stab: dict[str, float] | None = None,
     vol_days: int = 60,
     annual_sessions: int = 252,
 ) -> dict[str, dict[str, float]]:
-    """在 eligible 全域计算 A12 V11 全部 11 个原始因子（方向已统一为越大越好）。"""
+    """在 eligible 全域计算 Plan E 多因子原始值（方向已统一为越大越好）。"""
     flow_ratio = flow_ratio or {}
     flow_stab = flow_stab or {}
+    raw_closes = raw_closes or {}
     raw: dict[str, dict[str, float]] = {
         "mom_60_skip5": {},
+        "intraday_rev_20": {},
         "rev_20": {},
         "low_vol": {},
+        "ep_ttm": {},
         "roe": {},
         "cfoa": {},
         "growth": {},
@@ -562,7 +616,7 @@ def compute_raw_factors(
             px = close_mat[s]
             amt = amt_mat[s] if (amt_mat is not None and s in amt_mat.columns) else pd.Series(dtype=float)
 
-            # V11 核心流动性结构因子：amt_cv（成交额稳定度，取负）与 rel_amt（5/60缩量比，取负）
+            # 流动性结构因子：amt_cv（成交额稳定度，取负）与 rel_amt（5/60缩量比，取负）
             if len(amt) >= 60:
                 a60 = amt.iloc[-60:].replace(0, np.nan).dropna()
                 if len(a60) >= 40:
@@ -588,8 +642,15 @@ def compute_raw_factors(
                 ret_20 = float(c_now / float(px.iloc[-21]) - 1.0)
                 raw["rev_20"][s] = -ret_20
                 mom_skip5 = float(float(px.iloc[-6]) / float(px.iloc[-61]) - 1.0)
-                if vol_ann is not None and vol_ann > 1e-6:
-                    raw["mom_60_skip5"][s] = mom_skip5 / vol_ann
+                raw["mom_60_skip5"][s] = mom_skip5
+
+            # Plan E 震荡市日内洗盘反转：20 日累计 (close/open - 1) 取反
+            if open_mat is not None and s in open_mat.columns and len(px) >= 20:
+                op20 = open_mat[s].reindex(px.index).iloc[-20:].to_numpy(dtype=float)
+                cl20 = px.iloc[-20:].to_numpy(dtype=float)
+                valid_oc = (op20 > 0) & (cl20 > 0) & np.isfinite(op20) & np.isfinite(cl20)
+                if int(valid_oc.sum()) >= 15:
+                    raw["intraday_rev_20"][s] = -float(np.sum(cl20[valid_oc] / op20[valid_oc] - 1.0))
 
         if s in flow_ratio and number(flow_ratio[s]) is not None:
             raw["flow"][s] = float(flow_ratio[s])
@@ -608,6 +669,16 @@ def compute_raw_factors(
                     val = number(row[col])
                     if val is not None:
                         raw[raw_key][s] = val
+            # Plan E 盈利估值锚 ep_ttm（优先直读预计算列，否则用 CSMAR 归母净利TTM / (昨收 * 实收资本)）
+            if "ep_ttm" in fundamentals.columns and number(row["ep_ttm"]) is not None:
+                raw["ep_ttm"][s] = float(row["ep_ttm"])
+            elif {"net_profit_ttm", "paid_in_capital"}.issubset(fundamentals.columns):
+                np_ttm_v = number(row["net_profit_ttm"])
+                pic_v = number(row["paid_in_capital"])
+                rc_v = number(raw_closes.get(s))
+                if np_ttm_v is not None and pic_v is not None and pic_v > 0 and rc_v is not None and rc_v > 0:
+                    mkt_cap = rc_v * pic_v
+                    raw["ep_ttm"][s] = float(np.clip(np_ttm_v / mkt_cap, 0.0, 0.30)) if np_ttm_v > 0 else -0.05
     return raw
 
 
@@ -730,13 +801,19 @@ def combine_with_news(
     news_scores: dict[str, float] | None = None,
     *,
     news_weight: float = 0.15,
+    positive_scale: float = 1.0,
+    negative_scale: float = 1.0,
+    candidate_positive_scale: float = 1.0,
+    event_candidates: set[str] | tuple[str, ...] | list[str] = (),
 ) -> dict[str, float]:
-    """将因子分与新闻分 [-1, 1] 合成；严格拒绝旧百分制新闻分。
+    """将因子分与新闻分 [-1, 1] 合成；支持非对称权重抑制“报喜不报忧”正向噪音，严格拒绝旧百分制新闻分。
 
-    注意：V11 因子分为截面分位加权尺度 [0, 1]，当前默认 news_weight=0.15，
-    后续仍需在真实历史样本上做含费用回放校验。
+    - 负向新闻 (nv < 0)：按 news_weight * negative_scale 扣分（全力避雷）；
+    - 正文确认的事件候选池 C (nv > 0 且在 event_candidates)：按 news_weight * candidate_positive_scale 加分；
+    - 普通正向新闻 (nv > 0 且非事件候选 C)：按 news_weight * positive_scale 折扣加分，避免公关利好追高。
     """
     news_scores = news_scores or {}
+    cand_set = set(event_candidates or ())
     combined: dict[str, float] = {}
     for s, fval in factor_scores.items():
         fv = number(fval)
@@ -748,5 +825,13 @@ def combine_with_news(
             raise ValueError(f"新闻分非有限数值: {s}={nv_raw!r}")
         if nv < -1.0 - 1e-9 or nv > 1.0 + 1e-9:
             raise ValueError(f"拒绝超出 [-1, 1] 尺度（疑似旧百分制）的新闻分: {s}={nv}")
-        combined[s] = fv + news_weight * nv
+        if nv < 0.0:
+            eff_w = news_weight * negative_scale
+        elif nv > 0.0 and s in cand_set:
+            eff_w = news_weight * candidate_positive_scale
+        elif nv > 0.0:
+            eff_w = news_weight * positive_scale
+        else:
+            eff_w = news_weight
+        combined[s] = fv + eff_w * nv
     return combined

@@ -94,7 +94,13 @@ class NewsRiskPolicy:
 
 @dataclass(frozen=True)
 class IntegrationPolicy:
-    news_adjustment_cap_z: float = 0.15
+    news_adjustment_cap_z: float = 0.05
+    # 针对 A 股财经新闻“报喜不报忧”与 Plan E 强因子底盘采用轻权非对称融合：
+    # 重负向实质避雷(1.00)、保留正文确认事件候选 C(1.00)、大幅折扣普通正向公关噪音(0.20)；
+    # w=0.05 避免新闻单日覆盖低估值/低波优质股，同时降低组合回撤、波动与换手。
+    positive_news_scale: float = 0.20
+    candidate_positive_scale: float = 1.00
+    negative_news_scale: float = 1.00
     research_top_k: int = 50
 
 
@@ -113,7 +119,7 @@ class ResourceBudget:
     batched_model_call_limit: int = 90
     batched_token_budget_upper: int = 900000
     deferred_attempt_limit: int = 2
-    sandbox_limit_seconds: float = 900.0
+    sandbox_limit_seconds: float = 900.0  # 1203 手册 §2.4 沙箱单次 attempt 硬上限 900s（须 > minimum_llm_seconds=660）
     safety_margin_seconds: float = 45.0
     news_fetch_budget_seconds: float = 90.0
     long_risk_fetch_budget_seconds: float = 30.0
@@ -803,16 +809,23 @@ NEWS_TASK = '''你是本团队的A股事件研究员。任务是为程序提供�
 可以用一般金融知识解释利润、现金流、融资、经营能力和市场预期的影响路径；解释属于推断，不能写成已证实事实。
 公司代码只从possible_companies选择。提到分析师所在券商不等于新闻影响券商业绩。
 
-【先逐公司识别事件】
+【先逐公司识别事件（严防A股媒体“报喜不报忧”正向膨胀）】
 1. 区分直接主体、明确受影响对象、被引用的分析师、顺带提及。
 2. 区分业绩、合同、资本运作、产品/许可、政策、监管与信用事项，以及程序通知、股价复述。
 3. 区分已披露计划、实际实施、终止、传闻、否认、历史回顾。计划也可能改变预期，不强制等落地。
 4. 比较旧材料，指出究竟新增了哪项事实。仅本样本第一次看到，不等于全市场首次披露。
-5. 按公司判断方向。同一新闻对不同公司可不同。盈利增长不自动等于超预期，缺少预期对照就写未知。
+5. 按公司判断方向，正负门槛必须对称（不可对利好宽松、对利空过分保守）：
+   - 以下常见公关/滞后/常规波动噪音一律标 direction=0（绝不标 +1 或 -1）：
+     a) 历史定期报告回顾、盘点榜单、旧业绩复述（如非首次披露日泛泛回顾“前三季度净利润增长X%”），须标 claim_status=historical、direction=0；
+     b) 常规小幅业绩波动：本策略已内置定量财报因子，营收或净利润同比变动绝对值 < 15% 且无明确超预期/大幅低于预期表述的常规财报报道（如微增 7%、微降 7%），一律标 direction=0，避免与财报因子重复干扰；
+     c) 例行小额日度回购流水账（如单日百万级或H股日常小额回购进展、未见占总股本显著比例），标 event_type=procedural、direction=0；
+     d) 无具体金额与法律约束力的战略合作框架协议、获奖/参展/ESG宣传、董秘互动易例行回复、券商例行唱多软文，一律 direction=0。
+   - 仅当存在**新披露且有实质增量基本面改变**（重大新签订单/中标、首次披露的业绩大幅预增 >= 30%/扭亏为盈/明确超预期、核心产品获批、大额注销式回购/控股股东显著增持、重大资产重组等）时才给 direction=+1。
+   - 对真实大幅负面增量（净利润同比大幅下滑 >= 20%/由盈转亏/业绩下修、重要股东大额减持、订单取消、监管警示/问询/处罚、经营承压等）须如实标 direction=-1，不可因尚未构成退市级危机而抹平为 0。
 6. 数字要看口径、期间、执行条件和公司规模。小回购、长期分期订单不因绝对金额大就称重大利好。
-7. 不减持、终止减持不等于新增减持；H股回购不等于A股已回购；激励股份注销不等于市场回购。
+7. 不减持、终止减持不等于新增减持；H股日常回购不等于A股重大回购；激励股份注销不等于市场回购。
 8. 不按文章语气打情绪分。分别考虑经营基本面的变化与投资者短期预期的变化；官方发布不等于影响一定正面。
-9. 先提出最有依据的影响路径，再检查一个主要反例或不成立条件。两者证据相当时保留不明确，不强求方向。
+9. 先提出最有依据的影响路径，再检查一个主要反例或不成立条件。两者证据相当时保留 direction=0，不强求方向。
 
 【独立的突发利好评审】
 opportunity_type仅在普通正面、突发实质正面、没有机会、未知中选择。
@@ -1349,13 +1362,21 @@ def extract_events(articles, securities, as_of, llm=None, available_seconds=None
 
 def importance(event):
     if (event['direction'] == 0 or event['event_type'] in ['procedural', 'price_report', 'other']
-            or event.get('company_role', 'subject') in ['quoted_analyst', 'incidental', 'unknown']):
+            or event.get('company_role', 'subject') in ['quoted_analyst', 'incidental', 'unknown']
+            or event.get('claim_status') == 'historical'):
         return 0
     level = 1
     if event['event_type'] in ['earnings', 'order', 'buyback', 'shareholding']:
         quote = event.get('evidence_quote', '')
         quantified = bool(re.search(r'\d[\d.,]*(?:亿元|万元|万股|股|%|万美元|港元)', quote))
         scale_supported = event['event_type'] == 'earnings' or event.get('relative_scale_available', False)
+        if event['event_type'] == 'earnings':
+            pcts = [float(x) for x in re.findall(r'(\d+(?:\.\d+)?)\s*%', quote)]
+            mild_earnings = bool(pcts) and max(pcts) < 15.0 and event.get('materiality') not in ('medium', 'high')
+            if mild_earnings:
+                if event.get('analysis_method') == 'rule_title_baseline':
+                    return 0
+                scale_supported = False
         if event['stage'] in ['disclosed', 'implemented'] and quantified and scale_supported:
             level = 2
     materiality_supported = (
@@ -1928,7 +1949,17 @@ def evaluate_news_events(extraction, as_of, calendar, prices, reference, eligibl
             if long_matches:
                 later['related_document_ids'] = long_matches[:8]
 
-    scored = [score_event(e, calendar, prices, reference, as_of, parameters) for e in short_events]
+    # 当真实 LLM 批次正常工作时，隔离未进 LLM 批次的粗糙关键词降级事件（rule_title_baseline），
+    # 避免长尾正则误杀（如把个位数微降当重大利空）覆盖/污染 LLM 评分；硬风控与监管线索（risk_hint）照常保留。
+    llm_active = bool(
+        extraction.get('model_calls', 0) > 0
+        and any(b.get('method') == 'llm_json' for b in (extraction.get('batches') or ()))
+    )
+    scoring_events = [
+        e for e in short_events
+        if not (llm_active and e.get('analysis_method') == 'rule_title_baseline' and not e.get('risk_hint'))
+    ]
+    scored = [score_event(e, calendar, prices, reference, as_of, parameters) for e in scoring_events]
     risks = build_news_risk_decisions(risk_events, as_of, external_blocked)
     stocks = aggregate_events(scored, risks)
     candidates = select_event_candidates(scored, eligible, base_pool, external_blocked, risks)
@@ -1952,12 +1983,13 @@ def evaluate_news_events(extraction, as_of, calendar, prices, reference, eligibl
 
 def run_news_pipeline(articles, securities, as_of, calendar, prices, reference, eligible, base_pool,
                       factor_scores=None, llm=None, available_seconds=None, source_complete=None,
-                      external_blocked=(), parameters=None, carried_events=(), long_window_risk_events=()):
+                      external_blocked=(), parameters=None, carried_events=(), long_window_risk_events=(),
+                      max_model_calls=None):
     skip_ids = {str(e['document_id']) for e in (carried_events or ())}
     extraction = extract_events_batched(
         articles, securities, as_of, llm, available_seconds,
         focus_symbols=base_pool, calendar=calendar, source_complete=source_complete,
-        skip_document_ids=skip_ids,
+        max_model_calls=max_model_calls, skip_document_ids=skip_ids,
     )
     return evaluate_news_events(
         extraction, as_of, calendar, prices, reference, eligible, base_pool,
@@ -1985,6 +2017,7 @@ def run_course_news_study(
     planning_message: str = '',
     parameters: NewsParameters | None = None,
     enable_long_risk_scan: bool = True,
+    max_model_calls: int | None = None,
     clock=time.monotonic,
 ) -> dict:
     """课程 prepare_daily 专用新闻总入口：
@@ -2083,6 +2116,7 @@ def run_course_news_study(
         parameters=parameters,
         carried_events=carryover_in['carried_events'],
         long_window_risk_events=long_risk_events,
+        max_model_calls=max_model_calls,
     )
 
     candidates = [r['symbol'] for r in pipeline['candidate_decisions']['selected']]
