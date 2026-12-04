@@ -189,4 +189,4 @@ flowchart TD
 - **市场、预算与日频节流参数**：`market_regime`、`prev_market_regime`、`regime_tightened`、`effective_budget`、`category_caps`、`stock_cap`、`max_names`、`keep_rank`、`drift_band`、`daily_max_new_entries`（`2`）、`daily_min_score_margin`（`0.05`）。
 - **融合排名与全量新闻分**：`ranked_symbols`、`factor_scores`、`news_scores`、`composite_scores`（`因子分 + 0.15 × 新闻分`）、`all_scores_json`（全量合格股综合分，供开盘前查掉出 W+C 的老仓）、`all_news_scores_json`（全量匹配新闻分，供方案 B 判定负面新闻老仓免除最小分差门槛）。
   > *注：V11 因子分为 `[0, 1]` 截面分位尺度，与新闻分 `[-1, 1]` 已对齐采用 `0.15` 权重，后续真实历史回放时仍需按实际含费用表现复核。*
-- **合并风控与流动性**：`risk_caps_json`（技术止损 ∩ 新闻限仓）、`no_increase_json`（7 日止损冷却 ∪ 5 日过热 ∪ 新闻禁加）、`news_exit_json`（新闻极端退出）、`news_watch_json`（观察名单）、`adv_20d_json`（20 日日均成交额，单位：元）。
+- **合并风控、流动性与昨收真实价**：`risk_caps_json`（技术止损 ∩ 新闻限仓）、`no_increase_json`（7 日止损冷却 ∪ 5 日过热 ∪ 新闻禁加）、`news_exit_json`（新闻极端退出）、`news_watch_json`（观察名单）、`adv_20d_json`（20 日日均成交额，单位：元）、`prev_closes_json`（最新未复权收盘价，作盘中涨跌幅兜底参照；盘中优先取当日交易所对称涨跌停中点以免疫除权日拆股偏差）。

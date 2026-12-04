@@ -1,6 +1,4 @@
-"""CUFEL-Q* 主 Agent（第一部分夜间研究与第二部分开盘前初始化均已接入 A12 V11 股池分类、
-多因子、统一新闻、市场预算与盘前组合草案；第三部分盘中下单待接入，当前盘中保持 HOLD）。
-"""
+"""CUFEL-Q* 主 Agent（第一部分夜间研究、第二部分开盘前方案 B 初始化与第三部分 09:35 盘中执行均已全链路接通）。"""
 from __future__ import annotations
 
 import json
@@ -43,6 +41,7 @@ if __package__:
         build_premarket_plan,
         compute_adv_20d,
         compute_stock_risk_controls,
+        evaluate_intraday_decision,
         resolve_market_state,
     )
 else:  # arena selfcheck 直接从 submission 目录加载 agent.py
@@ -72,6 +71,7 @@ else:  # arena selfcheck 直接从 submission 目录加载 agent.py
         build_premarket_plan,
         compute_adv_20d,
         compute_stock_risk_controls,
+        evaluate_intraday_decision,
         resolve_market_state,
     )
 
@@ -174,11 +174,12 @@ class Plan(DailyPlan):
     news_watch_json: str = "[]"
     news_carryover_json: str = "{}"
 
-    # 合并后的单股风控与流动性参照（技术风控 ∩ 新闻硬风控，紧凑 JSON 避免超 256 项限制）
+    # 合并后的单股风控、流动性与昨收真实价参照（紧凑 JSON 避免超 256 项限制）
     risk_caps_json: str = "{}"
     no_increase_json: str = "[]"
     risk_reasons_json: str = "{}"
     adv_20d_json: str = "{}"
+    prev_closes_json: str = "{}"
 
     # 状态与边界声明
     portfolio_ready: bool = False
@@ -191,7 +192,7 @@ class Plan(DailyPlan):
 
 class State(ExecutionState):
     # 1) 研究衔接与当日生效执行配置（方案 B：日频限额平滑调仓）
-    schema_version: str = "v11-execution-state-v2"
+    schema_version: str = "v11-execution-state-v3"
     initialized_at: datetime | None = None
     trading_date: str = ""
     research_status: str = "RESEARCH_DATA_PENDING"
@@ -242,7 +243,7 @@ class State(ExecutionState):
     effective_no_increase_json: str = "[]"
     effective_exits_json: str = "[]"
 
-    # 4) 预留给第三部分 on_market_update 的盘中追踪状态
+    # 4) 第三部分 on_market_update 盘中执行与反馈闭环追踪状态
     observations: int = 0
     first_decision_at: datetime | None = None
     day_rebalance_done: bool = False
@@ -253,6 +254,13 @@ class State(ExecutionState):
     last_executed_weights: dict[str, float] = Field(default_factory=dict)
     last_feedback_status: str | None = None
     last_rejection_code: str | None = None
+    last_feedback_request_id: str = ""
+    last_submit_kind: str = ""
+    cooldown_rounds: int = 0
+    extra_cash_buffer: float = 0.0
+    pending_request_in_flight: bool = False
+    day_halted: bool = False
+    last_intraday_note: str = ""
     gaps_seen: int = 0
     suspensions_seen: int = 0
     last_closes: dict[str, float] = Field(default_factory=dict)
@@ -308,6 +316,23 @@ def _benchmark_close_series(benchmark: pd.DataFrame | None) -> pd.Series:
 
 def _compact_json(obj) -> str:
     return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _extract_raw_prev_closes(bars: pd.DataFrame | None, eligible: list[str] | tuple[str, ...]) -> dict[str, float]:
+    """提取最新已收盘交易日的真实未复权收盘价，供盘中与实时真实价对齐计算日内涨跌幅。"""
+    if bars is None or bars.empty or not {"symbol", "trading_date", "close"}.issubset(bars.columns):
+        return {}
+    elig_set = set(eligible)
+    df = bars[bars["symbol"].isin(elig_set)][["symbol", "trading_date", "close"]].copy()
+    if df.empty:
+        return {}
+    df["close"] = pd.to_numeric(df["close"], errors="coerce")
+    df = df.dropna(subset=["close"])
+    df = df[df["close"] > 0.0]
+    if df.empty:
+        return {}
+    df = df.sort_values(["symbol", "trading_date"]).drop_duplicates(subset=["symbol"], keep="last")
+    return {str(row["symbol"]): round(float(row["close"]), 4) for _, row in df.iterrows()}
 
 
 def _merge_risk_controls(
@@ -368,6 +393,7 @@ def to_plan(
     news_study: dict | None = None,
     stock_risk: tuple[dict[str, float], set[str], dict[str, list[str]]] | None = None,
     adv_20d: dict[str, float] | None = None,
+    prev_closes: dict[str, float] | None = None,
     generated_at: datetime | None = None,
     planning_note: str = "",
     extra_issues: list[str] | None = None,
@@ -598,6 +624,7 @@ def to_plan(
         no_increase_json=no_increase_json,
         risk_reasons_json=risk_reasons_json,
         adv_20d_json=_compact_json({str(s): round(float(v), 2) for s, v in sorted((adv_20d or {}).items())}),
+        prev_closes_json=_compact_json({str(s): round(float(v), 4) for s, v in sorted((prev_closes or {}).items())}),
         portfolio_ready=portfolio_ready,
         news_integrated=news_integrated,
         category_limits_applied=category_limits_applied,
@@ -624,7 +651,7 @@ def feedback_text(plan: Plan) -> str:
         f"- 新闻覆盖：短窗口可见 {news_cov.get('visible_documents', 0)} 篇，匹配 {news_cov.get('matching_documents', 0)} 篇，LLM回执 {news_cov.get('llm_acknowledged_documents', 0)} 篇（接力跳过 {news_cov.get('carried_over_skipped_documents', 0)} 篇），规则扫描 {news_cov.get('rule_scanned_documents', 0)} 篇，正文降级日 {len(news_cov.get('body_degraded_dates') or [])} 天；长窗口风险扫描 {news_cov.get('long_risk_scanned_days', 0)} 天命中 {news_cov.get('long_risk_candidate_hits', 0)} 条（补拉正文 {len(news_cov.get('long_risk_body_days') or [])} 天）",
         f"- 合并风控触发：仓位受限/止损 {len(risk_caps)} 只，禁止新增/冷却 {len(no_inc)} 只，新闻极端退出 {len(news_exits)} 只，新闻观察 {len(news_watches)} 只；20日ADV覆盖 {len(adv_map)} 只。",
         f"- 分类行情截至 {plan.style_price_date}；两分位均≤{plan.defensive_threshold:.0%}为相对防御型，任一≥{plan.high_risk_threshold:.0%}为高风险型。",
-        "- 当前阶段说明：第一部分夜间研究与第二部分开盘前初始化均已接入；第三部分盘中执行待接入（当前盘中保持 HOLD）；若需人工覆写请在 08:30 前上传 parameters.json。",
+        "- 当前阶段说明：第一部分夜间研究、第二部分开盘前方案 B 初始化与第三部分 09:35 盘中执行均已全链路接通（成交后盘中默认静默 HOLD，仅在必退风险股开板或拒单冷却重试时触发）；若需人工覆写请在 08:30 前上传 parameters.json。",
         "",
     ]
     if plan.ranked_symbols:
@@ -817,6 +844,7 @@ class Agent(ArenaAgent):
             close_mat, high_mat, eligible, overheat_5d=overheat_5d,
         )
         adv_20d = compute_adv_20d(amt_mat, eligible)
+        prev_closes = _extract_raw_prev_closes(panels.get("bars"), eligible)
 
         return to_plan(
             result,
@@ -825,6 +853,7 @@ class Agent(ArenaAgent):
             news_study=news_study,
             stock_risk=stock_risk,
             adv_20d=adv_20d,
+            prev_closes=prev_closes,
             generated_at=context.run_time,
             planning_note=planning_note,
             extra_issues=extra_issues,
@@ -986,4 +1015,110 @@ class Agent(ArenaAgent):
         state: ExecutionState,
     ) -> ExecutionResult:
         state.observations += 1
+        if state.first_decision_at is None:
+            state.first_decision_at = context.decision_time
+        try:
+            return self._on_market_update(update, context, plan, state)
+        except Exception as exc:
+            state.last_intraday_note = f"ON_MARKET_UPDATE_ERROR:{type(exc).__name__}"
+            return ExecutionResult.hold(state=state)
+
+    def _on_market_update(
+        self,
+        update: MarketUpdateBatch,
+        context: ExecutionContext,
+        plan: DailyPlan,
+        state: ExecutionState,
+    ) -> ExecutionResult:
+        eligible = get_eligible(plan) if hasattr(plan, "eligible_csv") else []
+        prev_closes_raw = _parse_plan_json(getattr(plan, "prev_closes_json", "{}"), {})
+        prev_closes = {
+            str(sym): float(val)
+            for sym, val in prev_closes_raw.items()
+            if isinstance(val, (int, float)) and not isinstance(val, bool)
+        }
+        risk_caps_raw = _parse_plan_json(getattr(state, "effective_risk_caps_json", "{}"), {})
+        risk_caps = {
+            str(sym): float(val)
+            for sym, val in risk_caps_raw.items()
+            if isinstance(val, (int, float)) and not isinstance(val, bool)
+        }
+        no_increase = [
+            str(s) for s in _parse_plan_json(getattr(state, "effective_no_increase_json", "[]"), [])
+            if isinstance(s, str)
+        ]
+        exits = [
+            str(s) for s in _parse_plan_json(getattr(state, "effective_exits_json", "[]"), [])
+            if isinstance(s, str)
+        ]
+
+        decision = evaluate_intraday_decision(
+            update=update,
+            decision_time=context.decision_time,
+            account=context.account,
+            rebalance_policy=context.rebalance_policy,
+            execution_feedback=context.execution_feedback,
+            trading_enabled=bool(state.trading_enabled),
+            rebalance_mode=str(state.rebalance_mode),
+            effective_budget=float(state.effective_budget),
+            opening_equity=float(state.opening_equity),
+            draft_target_weights=dict(state.draft_target_weights or {}),
+            effective_risk_caps=risk_caps,
+            effective_no_increase=no_increase,
+            effective_exits=exits,
+            eligible_symbols=eligible,
+            prev_closes=prev_closes,
+            day_rebalance_done=bool(state.day_rebalance_done),
+            rebalance_submitted_count=int(state.rebalance_submitted_count),
+            rebalance_executed_count=int(state.rebalance_executed_count),
+            rebalance_rejected_count=int(state.rebalance_rejected_count),
+            last_executed_weights=dict(state.last_executed_weights or {}),
+            last_feedback_status=state.last_feedback_status,
+            last_rejection_code=state.last_rejection_code,
+            last_feedback_request_id=str(state.last_feedback_request_id or ""),
+            last_submit_kind=str(state.last_submit_kind or ""),
+            cooldown_rounds=int(state.cooldown_rounds),
+            extra_cash_buffer=float(state.extra_cash_buffer),
+            in_flight=bool(state.pending_request_in_flight),
+            day_halted=bool(state.day_halted),
+        )
+
+        # 回写 State 追踪状态（last_closes 仅保留相关活跃标的，严格控制在 250 项以内防超 SDK 256 上限）
+        state.gaps_seen += int(decision["gaps_count"])
+        state.suspensions_seen += int(decision["suspensions_count"])
+        state.day_rebalance_done = bool(decision["day_rebalance_done"])
+        state.rebalance_submitted_count = int(decision["rebalance_submitted_count"])
+        state.rebalance_executed_count = int(decision["rebalance_executed_count"])
+        state.rebalance_rejected_count = int(decision["rebalance_rejected_count"])
+        state.last_executed_weights = dict(decision["last_executed_weights"])
+        state.last_feedback_status = decision["last_feedback_status"]
+        state.last_rejection_code = decision["last_rejection_code"]
+        state.last_feedback_request_id = str(decision["last_feedback_request_id"])
+        state.last_submit_kind = str(decision["submit_kind"])
+        state.cooldown_rounds = int(decision["cooldown_rounds"])
+        state.extra_cash_buffer = float(decision["extra_cash_buffer"])
+        state.pending_request_in_flight = bool(decision["in_flight"])
+        state.day_halted = bool(decision["day_halted"])
+        state.last_intraday_note = str(decision["note"])[:200]
+
+        latest_closes = decision["latest_closes"] or {}
+        if latest_closes:
+            active_syms = (
+                set(context.account.positions.keys())
+                | set(state.draft_target_weights.keys())
+                | set(decision["target_weights"].keys())
+            )
+            merged_closes = dict(state.last_closes or {})
+            for sym in sorted(active_syms):
+                if sym in latest_closes:
+                    merged_closes[sym] = round(float(latest_closes[sym]), 4)
+            if len(merged_closes) > 250:
+                keep_keys = sorted(active_syms)[:250]
+                merged_closes = {k: merged_closes[k] for k in keep_keys if k in merged_closes}
+            state.last_closes = merged_closes
+
+        if decision["action"] == "REBALANCE":
+            target_weights = dict(decision["target_weights"])
+            state.last_submitted_weights = target_weights
+            return ExecutionResult.rebalance_to(target_weights=target_weights, state=state)
         return ExecutionResult.hold(state=state)

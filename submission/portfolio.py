@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import math
+from datetime import timedelta, timezone
 import pandas as pd
 
 # ======================================================================
@@ -1623,4 +1624,596 @@ def build_premarket_plan(
         "applied_overrides": applied_overrides[:100],
         "ignored_overrides": list(dict.fromkeys(ignored_overrides))[:100],
         "init_issues": list(dict.fromkeys(init_issues))[:200],
+    }
+
+
+# ======================================================================
+# 六、第三部分盘中执行（on_market_update）纯函数：反馈闭环、实时风控与严苛节流
+# ======================================================================
+
+BEIJING_TZ = timezone(timedelta(hours=8))
+
+INTRADAY_PRIMARY_TIME = (9, 35)             # 每日主调仓窗口起点（与聚宽 09:35 统一调仓对齐）
+INTRADAY_CUTOFF_TIME = (14, 45)             # 临近收盘截止（14:45 及之后不再发单，杜绝 NO_NEXT_EXECUTION_MINUTE）
+INTRADAY_MAX_SUBMITS_PER_DAY = 3            # 全天最多提交次数上限（防异常场景连续刷拒单）
+INTRADAY_REJECT_COOLDOWN_ROUNDS = 2         # 拒单后冷却轮数（2 轮 = 10 分钟）
+INTRADAY_TIMEOUT_COOLDOWN_ROUNDS = 1        # 取价超时后冷却轮数（1 轮 = 5 分钟）
+INTRADAY_CASH_BUFFER = 0.01                 # 默认现金安全垫 1.0%（总权重上限 <= min(budget, 0.99)）
+INTRADAY_REJECT_EXTRA_BUFFER_STEP = 0.02    # 遇 INSUFFICIENT_CASH 拒单后每次额外增加 2% 现金缓冲
+INTRADAY_MAX_EXTRA_BUFFER = 0.06            # 额外现金缓冲上限 6%
+INTRADAY_CHASE_LIMIT = 0.06                 # 盘中新买/加仓防追高线：相对昨收涨幅 >= +6% 跳过买入
+INTRADAY_NEAR_LIMIT_UP_RATIO = 0.992        # 现价 >= 0.992 * 涨停价 时跳过新买（防 B->E 延迟期间封板整单拒）
+INTRADAY_STOCK_DROP_STOP_BUY = 0.06         # 待买股盘中急跌 <= -6% 暂停买入
+INTRADAY_PORTFOLIO_DROP_STOP_BUY = 0.03     # 组合实时权益较开盘跌 >= 3% 暂停当日所有新增买入
+INTRADAY_MIN_ORDER_DELTA = 0.005            # 已有持仓最小单股微调门槛 0.5%（过滤无意义微小调仓）
+
+
+def _to_beijing_hhmm(decision_time) -> tuple[int, int]:
+    """将带时区（或无时区）的 decision_time 归一化为北京时间 (hour, minute)。"""
+    if decision_time is None:
+        return (0, 0)
+    if getattr(decision_time, "tzinfo", None) is not None:
+        bj = decision_time.astimezone(BEIJING_TZ)
+        return (int(bj.hour), int(bj.minute))
+    return (int(decision_time.hour), int(decision_time.minute))
+
+
+def _feedback_status_name(feedback) -> str | None:
+    if feedback is None:
+        return None
+    raw = getattr(feedback, "status", None)
+    if raw is None:
+        return None
+    val = getattr(raw, "value", raw)
+    return str(val).upper()
+
+
+def _feedback_rejection_code(feedback) -> str | None:
+    if feedback is None:
+        return None
+    rej = getattr(feedback, "rejection", None)
+    if rej is None:
+        return None
+    code = getattr(rej, "code", None)
+    return str(code) if code is not None else "UNKNOWN"
+
+
+def _feedback_applied_weights(feedback) -> dict[str, float]:
+    if feedback is None:
+        return {}
+    applied = getattr(feedback, "applied_portfolio", None)
+    weights = getattr(applied, "weights", None) if applied is not None else None
+    if not weights:
+        return {}
+    out: dict[str, float] = {}
+    for sym, val in sorted(weights.items()):
+        f = _as_finite_float(val)
+        if _is_canonical_symbol(sym) and f is not None and f > 1e-6:
+            out[sym] = round(f, 6)
+    return out
+
+
+def _safe_min_sell_weight(
+    *,
+    pos_quantity: float,
+    pos_weight: float,
+    sellable_quantity: float | None,
+    ref_price: float,
+    equity: float,
+) -> float:
+    """按 SDK Runtime 冻结公式反推 T+1 安全最低目标权重，确保绝不触发 INPUT_SELLABLE_EXCEEDED。"""
+    if pos_quantity <= 0.0 or pos_weight <= 0.0:
+        return 0.0
+    if sellable_quantity is None:
+        return pos_weight
+    sellable = _as_finite_float(sellable_quantity)
+    if sellable is None or sellable <= 0.0:
+        return pos_weight
+    sellable_clamped = max(0.0, min(pos_quantity, sellable))
+    locked_qty = max(0.0, pos_quantity - sellable_clamped)
+    if locked_qty <= 1e-9:
+        return 0.0
+    if equity <= 0.0 or ref_price <= 0.0:
+        return pos_weight
+    # Runtime 向下取整到 100 股：floor(w * equity / px / 100) * 100 >= locked_qty
+    # 为防止浮点边界向下多截一手，向上留出 1% 整手余量并按真实权重上限截断。
+    min_lots_qty = math.ceil(locked_qty / 100.0) * 100.0
+    safe_w = ((min_lots_qty + 5.0) * ref_price) / equity
+    return min(pos_weight, max(safe_w, pos_weight * (locked_qty / pos_quantity)))
+
+
+def _extract_latest_closes(update) -> dict[str, float]:
+    """提取本批最后一分钟（last_sequence）的有效收盘价，缺口标的自然缺席。"""
+    latest: dict[str, float] = {}
+    last_seq = getattr(update, "last_sequence", None)
+    iter_bars = getattr(update, "iter_bars", None)
+    if callable(iter_bars):
+        for bar in iter_bars():
+            seq = getattr(bar, "sequence", None)
+            sym = getattr(bar, "symbol", None)
+            close = _as_finite_float(getattr(bar, "close", None))
+            if seq == last_seq and isinstance(sym, str) and close is not None and close > 0.0:
+                latest[sym] = close
+        return latest
+    bars = getattr(update, "bars", None)
+    if isinstance(bars, pd.DataFrame) and not bars.empty and {"sequence", "symbol", "close"}.issubset(bars.columns):
+        sub = bars[bars["sequence"] == last_seq]
+        for _, row in sub.iterrows():
+            sym = row["symbol"]
+            close = _as_finite_float(row["close"])
+            if isinstance(sym, str) and close is not None and close > 0.0:
+                latest[sym] = close
+    return latest
+
+
+def process_execution_feedback(
+    feedback,
+    *,
+    day_rebalance_done: bool,
+    last_submit_kind: str,
+    last_feedback_request_id: str,
+    cooldown_rounds: int,
+    extra_cash_buffer: float,
+    executed_count: int,
+    rejected_count: int,
+    last_executed_weights: dict[str, float],
+    last_feedback_status: str | None,
+    last_rejection_code: str | None,
+    in_flight: bool,
+    day_halted: bool,
+) -> dict[str, object]:
+    """消化上一轮延迟成交反馈（幂等处理，同一 request_id 不重复计数）。"""
+    out = {
+        "day_rebalance_done": bool(day_rebalance_done),
+        "last_feedback_request_id": str(last_feedback_request_id or ""),
+        "cooldown_rounds": max(0, int(cooldown_rounds)),
+        "extra_cash_buffer": max(0.0, float(extra_cash_buffer)),
+        "executed_count": int(executed_count),
+        "rejected_count": int(rejected_count),
+        "last_executed_weights": dict(last_executed_weights or {}),
+        "last_feedback_status": last_feedback_status,
+        "last_rejection_code": last_rejection_code,
+        "in_flight": bool(in_flight),
+        "day_halted": bool(day_halted),
+        "note": "",
+    }
+    status_name = _feedback_status_name(feedback)
+    if status_name is None:
+        # 若下一轮未收到 SCHEDULED/EXECUTED/REJECTED 反馈（例如上一轮决策超时未被平台接纳），
+        # 必须清除在途标志，避免整天死锁在 HOLD_ORDER_IN_FLIGHT。
+        out["in_flight"] = False
+        return out
+
+    req_id = str(getattr(feedback, "request_id", "") or "")
+    out["last_feedback_status"] = status_name
+
+    if status_name == "SCHEDULED":
+        out["in_flight"] = True
+        out["note"] = "FEEDBACK_SCHEDULED_IN_FLIGHT"
+        return out
+
+    # 同一终态 request_id 只消费一次（防止平台多轮持续透传同一终态导致重复计数）
+    already_processed = bool(req_id and req_id == out["last_feedback_request_id"])
+    if req_id:
+        out["last_feedback_request_id"] = req_id
+    out["in_flight"] = False
+
+    if status_name == "EXECUTED":
+        if not already_processed:
+            out["executed_count"] += 1
+        applied = _feedback_applied_weights(feedback)
+        if applied:
+            out["last_executed_weights"] = applied
+        out["last_rejection_code"] = None
+        if last_submit_kind == "PRIMARY":
+            out["day_rebalance_done"] = True
+        out["note"] = "FEEDBACK_EXECUTED"
+    elif status_name == "REJECTED":
+        code = _feedback_rejection_code(feedback) or "UNKNOWN"
+        out["last_rejection_code"] = code
+        if not already_processed:
+            out["rejected_count"] += 1
+            if code == "INSUFFICIENT_CASH":
+                out["extra_cash_buffer"] = min(
+                    INTRADAY_MAX_EXTRA_BUFFER,
+                    round(out["extra_cash_buffer"] + INTRADAY_REJECT_EXTRA_BUFFER_STEP, 6),
+                )
+                out["cooldown_rounds"] = max(out["cooldown_rounds"], INTRADAY_REJECT_COOLDOWN_ROUNDS)
+            elif code == "PLATFORM_EXECUTION_PRICE_TIMEOUT":
+                out["cooldown_rounds"] = max(out["cooldown_rounds"], INTRADAY_TIMEOUT_COOLDOWN_ROUNDS)
+            elif code == "NO_NEXT_EXECUTION_MINUTE":
+                out["day_halted"] = True
+            else:
+                out["cooldown_rounds"] = max(out["cooldown_rounds"], INTRADAY_REJECT_COOLDOWN_ROUNDS)
+        out["note"] = f"FEEDBACK_REJECTED:{code}"
+
+    return out
+
+
+def evaluate_intraday_decision(
+    *,
+    update,
+    decision_time,
+    account,
+    rebalance_policy,
+    execution_feedback,
+    trading_enabled: bool,
+    rebalance_mode: str,
+    effective_budget: float,
+    opening_equity: float,
+    draft_target_weights: dict[str, float],
+    effective_risk_caps: dict[str, float],
+    effective_no_increase: list[str] | tuple[str, ...] | set[str],
+    effective_exits: list[str] | tuple[str, ...] | set[str],
+    eligible_symbols: list[str] | tuple[str, ...] | set[str],
+    prev_closes: dict[str, float] | None,
+    day_rebalance_done: bool,
+    rebalance_submitted_count: int,
+    rebalance_executed_count: int,
+    rebalance_rejected_count: int,
+    last_executed_weights: dict[str, float],
+    last_feedback_status: str | None,
+    last_rejection_code: str | None,
+    last_feedback_request_id: str = "",
+    last_submit_kind: str = "",
+    cooldown_rounds: int = 0,
+    extra_cash_buffer: float = 0.0,
+    in_flight: bool = False,
+    day_halted: bool = False,
+    primary_time: tuple[int, int] = INTRADAY_PRIMARY_TIME,
+    cutoff_time: tuple[int, int] = INTRADAY_CUTOFF_TIME,
+    max_submits_per_day: int = INTRADAY_MAX_SUBMITS_PER_DAY,
+    cash_buffer: float = INTRADAY_CASH_BUFFER,
+    chase_limit: float = INTRADAY_CHASE_LIMIT,
+    stock_drop_stop_buy: float = INTRADAY_STOCK_DROP_STOP_BUY,
+    portfolio_drop_stop_buy: float = INTRADAY_PORTFOLIO_DROP_STOP_BUY,
+    min_order_delta: float = INTRADAY_MIN_ORDER_DELTA,
+) -> dict[str, object]:
+    """第三部分盘中执行核心决策（无状态纯函数）。
+
+    核心节奏（对齐聚宽 09:35 统一调仓，盘中其余 5 分钟严格控频）：
+    1. 09:35 发起当日主调仓（PRIMARY），一旦收到 EXECUTED 反馈即锁定 day_rebalance_done=True；
+    2. 成交后全天其余 45 轮严格 HOLD；唯一例外：若存在早盘跌停/停牌锁死的必退风险股（调出 E、止损或新闻 EXIT）
+       在盘中开板/复牌变为可卖（sell_allowed=True 且 sellable_quantity>0），允许补发一次只卖不买的 RISK_EXIT_ONLY；
+    3. 若主调仓因缺口或平台拒单尚未成交，经过冷却期并修正参数后允许有限次重试（全天最多提交 3 次，14:45 后止步）；
+    4. 严格守住 SDK 完整目标组合、T+1、整手、方向许可、追高拦截(+6%)、黑天鹅止买(-3%/-6%) 与 1% 现金安全垫。
+    """
+    latest_closes = _extract_latest_closes(update)
+    data_gaps = getattr(update, "data_gaps", None) or {}
+    bar_absences = getattr(update, "bar_absences", None) or {}
+    statuses = getattr(update, "instrument_statuses", None) or {}
+    last_seq = getattr(update, "last_sequence", None)
+
+    fb = process_execution_feedback(
+        execution_feedback,
+        day_rebalance_done=day_rebalance_done,
+        last_submit_kind=last_submit_kind,
+        last_feedback_request_id=last_feedback_request_id,
+        cooldown_rounds=cooldown_rounds,
+        extra_cash_buffer=extra_cash_buffer,
+        executed_count=rebalance_executed_count,
+        rejected_count=rebalance_rejected_count,
+        last_executed_weights=last_executed_weights,
+        last_feedback_status=last_feedback_status,
+        last_rejection_code=last_rejection_code,
+        in_flight=in_flight,
+        day_halted=day_halted,
+    )
+
+    def _hold(note: str, *, dec_cooldown: bool = False) -> dict[str, object]:
+        cd = max(0, fb["cooldown_rounds"] - (1 if dec_cooldown else 0))
+        return {
+            "action": "HOLD",
+            "target_weights": {},
+            "submit_kind": last_submit_kind,
+            "note": note,
+            "latest_closes": latest_closes,
+            "gaps_count": len(data_gaps),
+            "suspensions_count": len(bar_absences),
+            "day_rebalance_done": fb["day_rebalance_done"],
+            "rebalance_submitted_count": int(rebalance_submitted_count),
+            "rebalance_executed_count": fb["executed_count"],
+            "rebalance_rejected_count": fb["rejected_count"],
+            "last_executed_weights": fb["last_executed_weights"],
+            "last_feedback_status": fb["last_feedback_status"],
+            "last_rejection_code": fb["last_rejection_code"],
+            "last_feedback_request_id": fb["last_feedback_request_id"],
+            "cooldown_rounds": cd,
+            "extra_cash_buffer": fb["extra_cash_buffer"],
+            "in_flight": fb["in_flight"],
+            "day_halted": fb["day_halted"],
+        }
+
+    # ---- 1) 基础硬门禁：计划停牌/当日终止/在途单/额度/时间窗口/冷却 ----
+    if not trading_enabled or rebalance_mode == "HOLD_ONLY":
+        return _hold("HOLD_TRADING_DISABLED")
+    if fb["day_halted"]:
+        return _hold("HOLD_DAY_HALTED")
+    if fb["in_flight"]:
+        return _hold("HOLD_ORDER_IN_FLIGHT")
+
+    can_rebalance = bool(getattr(rebalance_policy, "can_rebalance", False))
+    remaining_rebalances = int(getattr(rebalance_policy, "remaining_rebalances", 0))
+    if not can_rebalance or remaining_rebalances <= 0:
+        return _hold("HOLD_NO_REBALANCE_QUOTA")
+    if rebalance_submitted_count >= max_submits_per_day:
+        return _hold("HOLD_MAX_SUBMITS_REACHED")
+
+    hhmm = _to_beijing_hhmm(decision_time)
+    if hhmm < primary_time:
+        return _hold("HOLD_BEFORE_PRIMARY_WINDOW")
+    if hhmm >= cutoff_time:
+        return _hold("HOLD_AFTER_CLOSE_CUTOFF")
+    if fb["cooldown_rounds"] > 0:
+        return _hold(f"HOLD_COOLDOWN:{fb['cooldown_rounds']}", dec_cooldown=True)
+
+    # ---- 2) 读取实时账户（权威真实持仓与权益）----
+    equity = _as_finite_float(getattr(account, "equity", None))
+    if equity is None or equity <= 0.0:
+        return _hold("HOLD_INVALID_LIVE_EQUITY")
+
+    positions = getattr(account, "positions", None) or {}
+    live_weights: dict[str, float] = {}
+    live_pos: dict[str, object] = {}
+    for sym, pos in sorted(positions.items()):
+        qty = _as_finite_float(getattr(pos, "quantity", 0.0)) or 0.0
+        w = _as_finite_float(getattr(pos, "weight", 0.0)) or 0.0
+        if qty <= 0.0 and w <= 0.0:
+            continue
+        if getattr(pos, "mark_is_stale", None) is True:
+            return _hold(f"HOLD_STALE_POSITION_MARK:{sym}")
+        live_weights[sym] = max(0.0, w)
+        live_pos[sym] = pos
+
+    eligible_set = set(eligible_symbols or ())
+    exit_set = set(effective_exits or ())
+    no_increase_set = set(effective_no_increase or ())
+    risk_caps_map = dict(effective_risk_caps or {})
+    prev_close_map = dict(prev_closes or {})
+
+    # 识别当前仍持有的必退风险股（调出中证500、技术止损、新闻 EXIT_WHEN_SELLABLE、人工 exit_symbols）
+    mandatory_held_exits = [
+        s for s in sorted(live_weights)
+        if s not in eligible_set or s in exit_set or risk_caps_map.get(s, STOCK_CAP) <= 1e-6
+    ]
+
+    # ---- 3) 严苛节流：主调仓完成后默认全天 HOLD，仅允许必退风险股开板补卖 ----
+    submit_kind = "PRIMARY"
+    if fb["day_rebalance_done"]:
+        sellable_unlocked_exits = []
+        for s in mandatory_held_exits:
+            st = statuses.get((last_seq, s))
+            pos = live_pos[s]
+            sellable = _as_finite_float(getattr(pos, "sellable_quantity", None))
+            if (
+                (last_seq, s) not in data_gaps
+                and st is not None
+                and getattr(st, "sell_allowed", None) is True
+                and sellable is not None
+                and sellable >= 100.0
+            ):
+                sellable_unlocked_exits.append(s)
+        if not sellable_unlocked_exits:
+            return _hold("HOLD_DAY_REBALANCE_DONE")
+        submit_kind = "RISK_EXIT_ONLY"
+
+    # ---- 4) 关键持仓数据缺口严苛校验（任何现有持仓缺 bar/方向未知 -> 整轮 HOLD）----
+    for s in sorted(live_weights):
+        if (last_seq, s) in data_gaps:
+            return _hold(f"HOLD_HELD_DATA_GAP:{s}")
+        st = statuses.get((last_seq, s))
+        if st is None or getattr(st, "sell_allowed", None) is None or getattr(st, "buy_allowed", None) is None:
+            return _hold(f"HOLD_HELD_STATUS_UNKNOWN:{s}")
+
+    # ---- 5) 构造本轮可执行目标基准（PRIMARY 用盘前草案；RISK_EXIT_ONLY 只卖必退股）----
+    if submit_kind == "RISK_EXIT_ONLY":
+        desired: dict[str, float] = {}
+        for s, w in live_weights.items():
+            desired[s] = 0.0 if s in mandatory_held_exits else w
+    else:
+        desired = {s: float(w) for s, w in (draft_target_weights or {}).items() if _as_finite_float(w) is not None and float(w) > 1e-6}
+        if not desired and not live_weights:
+            return _hold("HOLD_EMPTY_DRAFT_AND_ACCOUNT")
+
+    # 盘中组合急跌止买刹车（较开盘权益跌 >= 3% -> 本轮禁止所有新增买入/加仓，仍允许计划卖出）
+    portfolio_stop_buy = (
+        opening_equity > 0.0
+        and (equity / opening_equity - 1.0) <= -portfolio_drop_stop_buy
+    )
+
+    # ---- 6) 逐股适配：方向许可、T+1 锁仓底线、防追高 (+6%) 与急跌止买 (-6%) ----
+    executable: dict[str, float] = {}
+    locked_floor: dict[str, float] = {}
+    buy_blocked_notes: list[str] = []
+
+    all_syms = sorted(set(live_weights) | set(desired))
+    for s in all_syms:
+        cur_w = live_weights.get(s, 0.0)
+        des_w = desired.get(s, 0.0)
+        st = statuses.get((last_seq, s))
+        px = latest_closes.get(s)
+        pos = live_pos.get(s)
+        if px is None and pos is not None:
+            px = _as_finite_float(getattr(pos, "mark_price", None))
+
+        # 情况 A：需要减仓或清仓（des_w < cur_w）
+        if cur_w > 0.0 and des_w < cur_w - 1e-6:
+            if st is None or getattr(st, "sell_allowed", None) is not True:
+                # 跌停/停牌不可卖 -> 必须保留原权重，绝不遗漏导致清仓拒单
+                executable[s] = cur_w
+                locked_floor[s] = cur_w
+                continue
+            qty = _as_finite_float(getattr(pos, "quantity", 0.0)) or 0.0
+            sellable = getattr(pos, "sellable_quantity", None)
+            min_w = _safe_min_sell_weight(
+                pos_quantity=qty,
+                pos_weight=cur_w,
+                sellable_quantity=sellable,
+                ref_price=px or 0.0,
+                equity=equity,
+            )
+            final_w = max(des_w, min_w)
+            # 若非清仓且减持股数不足 1 手，保持原仓位避免无效微调
+            if final_w > 1e-6 and px is not None and px > 0.0:
+                cur_lots_qty = int(qty)
+                tgt_lots_qty = int(final_w * equity / px / 100.0) * 100
+                if cur_lots_qty - tgt_lots_qty < 100:
+                    final_w = cur_w
+            if final_w > 1e-6:
+                executable[s] = final_w
+                if min_w > 1e-6:
+                    locked_floor[s] = min(final_w, min_w)
+            continue
+
+        # 情况 B：需要新买或加仓（des_w > cur_w）
+        if des_w > cur_w + 1e-6:
+            # 1) 组合日内黑天鹅止买 / RISK_ONLY / RISK_EXIT_ONLY / no_increase
+            blocked_buy = (
+                portfolio_stop_buy
+                or rebalance_mode == "RISK_ONLY"
+                or submit_kind == "RISK_EXIT_ONLY"
+                or s in no_increase_set
+                or s in exit_set
+                or s not in eligible_set
+            )
+            # 2) 数据缺口 / 方向不可买 / 无有效现价
+            if (
+                not blocked_buy
+                and (
+                    (last_seq, s) in data_gaps
+                    or st is None
+                    or getattr(st, "buy_allowed", None) is not True
+                    or px is None
+                    or px <= 0.0
+                )
+            ):
+                blocked_buy = True
+                buy_blocked_notes.append(f"BUY_UNAVAILABLE:{s}")
+
+            # 3) 逼近涨停防撞板（防 B->E 两分钟内封板触发 EXECUTION_CONSTRAINT_CHANGED）
+            if not blocked_buy and st is not None and px is not None:
+                lim_up = _as_finite_float(getattr(st, "limit_up", None))
+                if lim_up is not None and lim_up > 0.0 and px >= lim_up * INTRADAY_NEAR_LIMIT_UP_RATIO:
+                    blocked_buy = True
+                    buy_blocked_notes.append(f"NEAR_LIMIT_UP:{s}")
+
+            # 4) 盘中相对调整后昨收追高 (+6%) 或急跌 (-6%) 拦截
+            # 按手册除权日约定：优先用当日交易所对称涨跌停中点 (limit_up + limit_down)/2 作为调整后 pre_close，
+            # 既天然免疫除权日拆股假暴跌，又兼容合成盘中行情；缺涨跌停价时再回退夜间 prev_closes。
+            if not blocked_buy and px is not None:
+                ref_pre_close = None
+                if st is not None:
+                    lu = _as_finite_float(getattr(st, "limit_up", None))
+                    ld = _as_finite_float(getattr(st, "limit_down", None))
+                    if lu is not None and ld is not None and lu > ld > 0.0:
+                        ref_pre_close = 0.5 * (lu + ld)
+                if ref_pre_close is None:
+                    ref_pre_close = _as_finite_float(prev_close_map.get(s))
+                if ref_pre_close is not None and ref_pre_close > 0.0:
+                    intraday_ret = px / ref_pre_close - 1.0
+                    if intraday_ret >= chase_limit:
+                        blocked_buy = True
+                        buy_blocked_notes.append(f"CHASE_GUARD:{s}")
+                    elif intraday_ret <= -stock_drop_stop_buy:
+                        blocked_buy = True
+                        buy_blocked_notes.append(f"DROP_GUARD:{s}")
+
+            if blocked_buy:
+                # 买不成不强买替补，老仓保留原权重、新股跳过留现金
+                if cur_w > 1e-6:
+                    executable[s] = cur_w
+                    locked_floor[s] = cur_w
+            else:
+                # 若总金额连 1 手都买不起（< 100 股），新股跳过、老仓保留原权重
+                if cur_w <= 1e-6 and px is not None and (des_w * equity) < px * 100.0:
+                    continue
+                executable[s] = des_w
+                if cur_w > 1e-6:
+                    locked_floor[s] = cur_w
+            continue
+
+        # 情况 C：持仓权重保持不变
+        if cur_w > 1e-6:
+            executable[s] = cur_w
+            locked_floor[s] = cur_w
+
+    # ---- 7) 现金安全垫与权重和硬上限 <= min(effective_budget, 1 - buffer) ----
+    total_buffer = min(0.15, max(0.0, float(cash_buffer)) + fb["extra_cash_buffer"])
+    weight_cap = min(max(0.0, float(effective_budget)), 1.0 - total_buffer)
+    weight_cap = max(0.0, min(1.0 - 1e-6, weight_cap))
+
+    total_exec = sum(executable.values())
+    if total_exec > weight_cap + 1e-9:
+        excess = total_exec - weight_cap
+        # 优先仅缩减本轮新增买入额度，绝不碰锁仓底线与老仓保留底线
+        adjustable = [s for s in sorted(executable) if executable[s] > locked_floor.get(s, 0.0) + 1e-9]
+        adj_sum = sum(executable[s] - locked_floor.get(s, 0.0) for s in adjustable)
+        if adj_sum > 0.0:
+            scale = min(1.0, excess / adj_sum)
+            for s in adjustable:
+                fl = locked_floor.get(s, 0.0)
+                executable[s] = max(fl, executable[s] - scale * (executable[s] - fl))
+
+    # 清洗极小权重并确保严格总和 <= 1.0 - 1e-6（SDK 硬约束）
+    final_weights = {
+        s: round(float(w), 6)
+        for s, w in sorted(executable.items())
+        if _is_canonical_symbol(s) and math.isfinite(w) and w > 1e-6
+    }
+    final_total = sum(final_weights.values())
+    if final_total > 1.0 - 1e-6:
+        scale_down = (1.0 - 1e-4) / final_total
+        final_weights = {
+            s: math.floor(w * scale_down * 1_000_000) / 1_000_000
+            for s, w in final_weights.items()
+        }
+        final_weights = {s: w for s, w in final_weights.items() if w > 1e-6}
+
+    # ---- 8) 最终偏差检验：无实质调仓（所有变动 < 0.5% 且无新开/清仓）直接 HOLD ----
+    compare_syms = set(live_weights) | set(final_weights)
+    has_material_trade = False
+    for s in compare_syms:
+        cw = live_weights.get(s, 0.0)
+        fw = final_weights.get(s, 0.0)
+        if (cw <= 1e-6 < fw) or (fw <= 1e-6 < cw) or abs(fw - cw) >= min_order_delta:
+            has_material_trade = True
+            break
+
+    if not has_material_trade:
+        # 若原本是主调仓但因所有变动均无需下单（或已自然对齐），标记今日无需再折腾
+        note = "HOLD_NO_EXECUTABLE_DELTA"
+        if portfolio_stop_buy:
+            note = "HOLD_PORTFOLIO_DROP_STOP_BUY"
+        elif buy_blocked_notes:
+            note = f"HOLD_BUY_GUARDED:{','.join(buy_blocked_notes[:3])}"
+        return _hold(note)
+
+    # SDK rebalance_to 不能提交空字典，若确需全清仓且无可留仓位由上层或单只处理；
+    # 核验目标非空（若全清且 live_weights 非空，SDK 允许 target_weights={} 表示全现金）
+    note_tag = f"SUBMIT_{submit_kind}"
+    if portfolio_stop_buy:
+        note_tag += "_SELL_ONLY_DROP_GUARD"
+    elif buy_blocked_notes:
+        note_tag += f"_GUARDED({len(buy_blocked_notes)})"
+
+    return {
+        "action": "REBALANCE",
+        "target_weights": final_weights,
+        "submit_kind": submit_kind,
+        "note": note_tag,
+        "latest_closes": latest_closes,
+        "gaps_count": len(data_gaps),
+        "suspensions_count": len(bar_absences),
+        "day_rebalance_done": fb["day_rebalance_done"],
+        "rebalance_submitted_count": int(rebalance_submitted_count) + 1,
+        "rebalance_executed_count": fb["executed_count"],
+        "rebalance_rejected_count": fb["rejected_count"],
+        "last_executed_weights": fb["last_executed_weights"],
+        "last_feedback_status": fb["last_feedback_status"],
+        "last_rejection_code": fb["last_rejection_code"],
+        "last_feedback_request_id": fb["last_feedback_request_id"],
+        "cooldown_rounds": fb["cooldown_rounds"],
+        "extra_cash_buffer": fb["extra_cash_buffer"],
+        "in_flight": True,
+        "day_halted": fb["day_halted"],
     }
